@@ -262,7 +262,7 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
     $script:playStream = New-Object System.IO.MemoryStream(, $bytes)
     $script:player = New-Object System.Media.SoundPlayer($script:playStream)
     $script:player.Play()                       # asynchronous
-    $script:playEnd = [DateTime]::UtcNow.AddSeconds($secs + 0.08)
+    $script:playEnd = [DateTime]::UtcNow.AddSeconds($secs + 0.2)
 }
 
 if ($Engine -ne "windows") {

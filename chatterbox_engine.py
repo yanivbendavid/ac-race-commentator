@@ -23,7 +23,7 @@ MOODS = [(0.35, 0.5), (0.5, 0.5), (0.8, 0.4), (1.1, 0.3)]
 TURBO_HUGE = ["[surprised] ", "[dramatic] ", "[surprised] "]
 # Speaking tempo per mood (pitch unchanged), on top of trimming dead air.
 # Race commentators talk fast, faster still when something happens.
-TEMPO = [1.08, 1.18, 1.24, 1.30]
+TEMPO = [1.0, 1.07, 1.11, 1.15]
 
 
 def lower_priority():
