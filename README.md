@@ -1,0 +1,56 @@
+# Race Commentator for Assetto Corsa
+
+A Python app for Assetto Corsa (Content Manager / Custom Shaders Patch) that commentates
+races and qualifying out loud, live, from the game's telemetry:
+
+- Overtakes, battles, lead changes, pit stops, lap and finish calls, qualifying improvements and timesheets.
+- **Where** it happens: corner names from the track's `data/sections.ini`, or "Turn N" detected from
+  the AI racing line (`ai/fast_lane.ai`). For example: "Norris takes the lead into Remus!"
+- **Incidents**: spins, offs, contact between cars, cars stopped on track, rejoins and positions lost,
+  yellow flags. Detected by comparing each car's speed with the expected racing speed at that point.
+- Full driver names on first mention, then surnames.
+- Excitement levels: calm updates are calm; lead changes, contact and the finish get a bigger delivery.
+- Optional AI mode: Claude writes each line from the race situation (needs an Anthropic API key).
+
+## Files
+
+| File | What it is |
+|---|---|
+| `RaceCommentator.py` | The AC app (runs on AC's embedded Python 3.3). Reads telemetry, decides what to say. |
+| `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
+| `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
+| `chatterbox_engine.py` | Chatterbox (Turbo) neural voice, runs on the GPU. Goes in `chatterbox/`. |
+| `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
+| `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (female). Delete it to use Chatterbox's built-in voice. |
+| `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
+
+The game never waits on the voice: all communication with the helper happens on a background thread.
+
+## Install
+
+1. Copy this folder to `assettocorsa/apps/python/RaceCommentator/`.
+2. Enable it: in `Documents/Assetto Corsa/cfg/python.ini` add
+   ```ini
+   [RACECOMMENTATOR]
+   ACTIVE=1
+   ```
+   (or tick it in Content Manager's Python apps settings).
+3. Install a voice engine (not in this repository because of size):
+   - **Chatterbox Turbo** (default, most human, NVIDIA GPU): a portable Python 3.12 in
+     `chatterbox/python` with `torch==2.6.0`/`torchaudio==2.6.0` (CUDA 12.4 build) and
+     `chatterbox-tts==0.1.7`. The model (`ResembleAI/chatterbox-turbo`, ~3.8 GB) downloads to
+     `chatterbox/hf` on first run with `HF_HOME` set there.
+   - **Kokoro** (CPU fallback): a portable Python 3.12 in `kokoro/python` with `kokoro-onnx`, and
+     `kokoro-v1.0.int8.onnx` plus `voices-v1.0.bin` in `kokoro/model`.
+   - Without either, it falls back to the Windows voice.
+
+If Chatterbox can't keep up during a race (the game shares the GPU), it switches itself to Kokoro
+and notes it in `voice_log.txt`.
+
+## Settings (config.ini)
+
+- `engine` = `chatterbox` | `kokoro` | `piper` | `windows`
+- `chatterbox_model` = `turbo` (keeps up in-game) | `standard` (emotion dial, too slow in-game)
+- `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3
+- `colour_commentator` = 0 or 1 (second voice reacting; best left 0 with Chatterbox)
+- `[ai] enabled` = 1 for Claude-written lines (uses the `ANTHROPIC_API_KEY` environment variable)

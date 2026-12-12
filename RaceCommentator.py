@@ -1,0 +1,2019 @@
+# Race Commentator - live English commentary for Assetto Corsa
+# Python app (AC embedded Python 3.3: no f-strings!)
+#
+# Reads telemetry of every car (positions, track progress, speed, laps,
+# pit lane, lap times), detects race events (start, overtakes, battles,
+# fastest laps, pit stops, slow cars, final lap, finish) and turns them into
+# spoken commentary through a hidden Windows text-to-speech helper.
+
+import os
+import sys
+import time
+import random
+import struct
+import json
+import threading
+import re
+
+try:
+    import ac
+    import acsys
+except ImportError:  # allows offline testing with a mock
+    ac = None
+    acsys = None
+
+APP_NAME = "Race Commentator"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+AC_ROOT = os.path.abspath(os.path.join(APP_DIR, "..", "..", ".."))
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+import trackmap  # noqa: E402  (lives next to this file)
+LOG_FILE = os.path.join(APP_DIR, "commentary_log.txt")
+SPEAKER_PS1 = os.path.join(APP_DIR, "speaker.ps1")
+STATE_FILE = os.path.join(APP_DIR, "speaker_state.txt")
+CONFIG_FILE = os.path.join(APP_DIR, "config.ini")
+AI_LOG_FILE = os.path.join(APP_DIR, "ai_log.txt")
+VOICE_LOG_FILE = os.path.join(APP_DIR, "voice_log.txt")
+
+SESSION_PRACTICE, SESSION_QUALIFY, SESSION_RACE = 0, 1, 2
+STATUS_LIVE = 2
+
+NUMWORDS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight",
+            9: "nine", 10: "ten", 11: "eleven", 12: "twelve"}
+ROW_WORDS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight",
+             9: "nine", 10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen",
+             15: "fifteen", 16: "sixteen", 17: "seventeen", 18: "eighteen"}
+
+ORDINALS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+            "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth",
+            "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth",
+            "nineteenth", "twentieth"]
+
+
+def ordinal(pos0):
+    """0-based position -> 'third' / 'P24'."""
+    if 0 <= pos0 < len(ORDINALS):
+        return ORDINALS[pos0]
+    return "P{0}".format(pos0 + 1)
+
+
+TENTHS = ["", "a tenth", "two tenths", "three tenths", "four tenths", "five tenths",
+          "six tenths", "seven tenths", "eight tenths", "nine tenths"]
+HUNDREDTHS = ["", "one hundredth", "two hundredths", "three hundredths", "four hundredths",
+              "five hundredths", "six hundredths", "seven hundredths", "eight hundredths",
+              "nine hundredths"]
+
+
+def fmt_gap(sec, fine=False):
+    """Gap in words, the way a commentator says it."""
+    if fine and sec < 0.1:
+        h = min(9, int(round(sec * 100)))
+        return "just {0}".format(HUNDREDTHS[h]) if h >= 1 else "less than a hundredth"
+    if sec < 0.1:
+        return "less than a tenth"
+    if sec < 0.95:
+        return TENTHS[int(round(sec * 10))]
+    if sec < 1.05:
+        return "a second"
+    return "{0:.1f} seconds".format(sec)
+
+
+def join_names(names):
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def fix_caps(text):
+    """Capitalise the first letter of every sentence."""
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text)
+
+
+NAME_TAGS = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+
+
+def clean_name(name):
+    """'Christophe Pirart - Jeremy Rockwell (95%)' -> 'Christophe Pirart'."""
+    n = NAME_TAGS.sub("", name or "")
+    for sep in (" - ", " / ", " & ", ", "):
+        if sep in n:
+            n = n.split(sep)[0]
+    n = " ".join(n.replace("_", " ").split())
+    if n and n == n.lower():
+        n = " ".join(w[:1].upper() + w[1:] for w in n.split())   # "racerx" -> "Racerx"
+    return n or (name or "").strip()
+
+
+def fmt_laptime(ms):
+    """Returns (display, spoken) for a lap time in ms."""
+    total = ms / 1000.0
+    m = int(total // 60)
+    s = total - m * 60
+    display = "{0}:{1:06.3f}".format(m, s)
+    whole = int(s)
+    tenth = int((s - whole) * 10)
+    if m > 0:
+        sec_part = ("oh {0}".format(whole) if whole < 10 else str(whole))
+        spoken = "{0} {1} point {2}".format(m, sec_part, tenth)
+    else:
+        spoken = "{0} point {1} seconds".format(whole, tenth)
+    return display, spoken
+
+
+def _ui_track_name(name, layout):
+    """The track's own display name from ui/[layout/]ui_track.json."""
+    import re
+    base = os.path.join(AC_ROOT, "content", "tracks", name or "", "ui")
+    for p in ([os.path.join(base, layout, "ui_track.json")] if layout else []) + [os.path.join(base, "ui_track.json")]:
+        try:
+            with open(p, "rb") as f:
+                raw = f.read().decode("utf-8", "ignore")
+            m = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+            if m:
+                n = m.group(1).split(" - ")[0].split(" (")[0]
+                n = re.sub(r"\b(19|20)\d\d\b", "", n)          # drop years
+                n = re.sub(r"\b(F1|GP|Layout)\b", "", n)
+                n = " ".join(n.replace("-", " ").split())
+                if n:
+                    return n
+        except Exception:
+            pass
+    return ""
+
+
+def pretty_track(name, layout):
+    ui = _ui_track_name(name, layout)
+    if ui:
+        return ui
+    n = name or "the circuit"
+    for p in ("ks_", "rt_", "acu_", "rss_", "fn_", "vrc_", "pk_", "lilski_"):
+        if n.lower().startswith(p):
+            n = n[len(p):]
+    n = n.replace("_", " ").replace("-", " ").strip().title()
+    if layout:
+        lay = layout.replace("_", " ").replace("-", " ").strip()
+        if lay and lay.lower() not in n.lower():
+            lay = lay.upper() if len(lay) <= 3 else lay.title()
+            n = "{0} {1}".format(n, lay)
+    return n
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+class Config(object):
+    def __init__(self):
+        self.voice_enabled = True
+        self.voice_name = ""
+        self.rate = 1
+        self.volume = 100
+        self.chattiness = 2
+        self.max_window_lines = 6
+        self.ai_enabled = False
+        self.ai_model = "claude-opus-5-5"
+        self.ai_effort = "low"
+        self.ai_timeout = 6.0
+        self.ai_style = ""
+        self.engine = "kokoro"
+        self.piper_voice = "en_US-ryan-high"
+        self.kokoro_voice = "bm_george"
+        self.kokoro_threads = 4
+        self.colour_voice = "bf_emma"
+        self.chatterbox_model = "turbo"
+        self.two_voices = True
+        self.speed = 1.1
+        self.detail = 3
+        try:
+            import configparser
+            cp = configparser.ConfigParser()
+            cp.read(CONFIG_FILE)
+            self.voice_enabled = cp.getboolean("voice", "enabled", fallback=True)
+            self.voice_name = cp.get("voice", "voice_name", fallback="").strip()
+            self.rate = cp.getint("voice", "rate", fallback=1)
+            self.volume = cp.getint("voice", "volume", fallback=100)
+            self.chattiness = max(1, min(3, cp.getint("commentary", "chattiness", fallback=2)))
+            self.detail = max(1, min(3, cp.getint("commentary", "detail", fallback=self.detail)))
+            self.ai_enabled = cp.getboolean("ai", "enabled", fallback=False)
+            self.ai_model = cp.get("ai", "model", fallback=self.ai_model).strip() or self.ai_model
+            self.ai_effort = cp.get("ai", "effort", fallback=self.ai_effort).strip() or self.ai_effort
+            self.ai_timeout = cp.getfloat("ai", "timeout_seconds", fallback=self.ai_timeout)
+            self.ai_style = cp.get("ai", "style", fallback="").strip()
+            self.engine = cp.get("voice", "engine", fallback=self.engine).strip().lower() or "kokoro"
+            self.kokoro_voice = cp.get("voice", "kokoro_voice", fallback=self.kokoro_voice).strip() or self.kokoro_voice
+            self.kokoro_threads = max(1, min(8, cp.getint("voice", "kokoro_threads", fallback=self.kokoro_threads)))
+            self.colour_voice = cp.get("voice", "colour_voice", fallback=self.colour_voice).strip() or self.colour_voice
+            self.chatterbox_model = cp.get("voice", "chatterbox_model", fallback=self.chatterbox_model).strip().lower() or "turbo"
+            self.two_voices = cp.getboolean("commentary", "colour_commentator", fallback=self.two_voices)
+            self.piper_voice = cp.get("voice", "piper_voice", fallback=self.piper_voice).strip() or self.piper_voice
+            self.speed = cp.getfloat("voice", "speed", fallback=self.speed)
+        except Exception as e:
+            log("config: " + str(e))
+
+
+def log(msg):
+    try:
+        if ac:
+            ac.log("[RaceCommentator] " + str(msg))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Shared memory (session type, status, total laps) - optional
+# ---------------------------------------------------------------------------
+class SessionInfo(object):
+    def __init__(self):
+        self.mm = None
+        try:
+            import mmap
+            self.mm = mmap.mmap(0, 180, "acpmf_graphics")
+        except Exception as e:
+            log("shared memory unavailable: " + str(e))
+
+    def read(self):
+        """Returns (status, session, total_laps, time_left_seconds) or (-1, -1, 0, -1)."""
+        if not self.mm:
+            return -1, -1, 0, -1.0
+        try:
+            self.mm.seek(0)
+            data = self.mm.read(176)
+            status, session = struct.unpack_from("<ii", data, 4)
+            total_laps = struct.unpack_from("<i", data, 172)[0]
+            if total_laps < 0 or total_laps > 1000:
+                total_laps = 0
+            time_left = struct.unpack_from("<f", data, 152)[0] / 1000.0
+            if not (0 <= time_left < 100000):
+                time_left = -1.0
+            return status, session, total_laps, time_left
+        except Exception:
+            return -1, -1, 0, -1.0
+
+    def close(self):
+        try:
+            if self.mm:
+                self.mm.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Voice output (hidden PowerShell + System.Speech)
+# ---------------------------------------------------------------------------
+class Voice(object):
+    """Talks to the speaker helper. All pipe and file I/O happens on a
+    background thread, so the game's thread never waits on the voice."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.proc = None
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.outbox = []
+        self.sent = 0
+        self.done = 0
+        self.est_end = 0.0
+        self.min_end = 0.0
+        self.last_send = 0.0
+        self.restarts = 0
+        self.ready = False
+        self.started_at = 0.0
+        self.updates = []           # (sequence number, text actually spoken)
+        if cfg.voice_enabled:
+            self.start()
+
+    def build_args(self):
+        args = ["powershell.exe", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                "-File", SPEAKER_PS1, "-StateFile", STATE_FILE,
+                "-Rate", str(self.cfg.rate), "-Volume", str(self.cfg.volume),
+                "-LogFile", VOICE_LOG_FILE]
+        if self.cfg.voice_name:
+            args += ["-Voice", self.cfg.voice_name]
+        piper_dir = os.path.join(APP_DIR, "piper")
+        args += ["-Engine", self.cfg.engine,
+                 "-PiperExe", os.path.join(piper_dir, "piper.exe"),
+                 "-PiperModel", os.path.join(piper_dir, "voices", self.cfg.piper_voice + ".onnx"),
+                 "-LengthScale", "{0:.2f}".format(1.0 / max(0.5, min(2.0, self.cfg.speed)))]
+        args += ["-KokoroDir", os.path.join(APP_DIR, "kokoro"),
+                 "-KokoroVoice", self.cfg.kokoro_voice,
+                 "-KokoroVoice2", self.cfg.colour_voice,
+                 "-KokoroSpeed", "{0:.2f}".format(max(0.5, min(2.0, self.cfg.speed))),
+                 "-KokoroThreads", str(self.cfg.kokoro_threads),
+                 "-ChatterboxDir", os.path.join(APP_DIR, "chatterbox"),
+                 "-ChatterboxModel", "standard" if self.cfg.chatterbox_model == "standard" else "turbo"]
+        if self.cfg.ai_enabled:
+            args += ["-Ai", "-Model", self.cfg.ai_model, "-Effort", self.cfg.ai_effort,
+                     "-TimeoutSec", str(self.cfg.ai_timeout)]
+            if self.cfg.ai_style:
+                args += ["-Style", self.cfg.ai_style]
+        return args
+
+    def start(self):
+        try:
+            import subprocess
+            try:
+                os.remove(STATE_FILE)
+            except Exception:
+                pass
+            proc = subprocess.Popen(self.build_args(), stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=0x08000000 | 0x00004000)  # NO_WINDOW | BELOW_NORMAL
+            with self.lock:
+                self.proc = proc
+                self.ready = False
+                self.started_at = time.time()
+                self.sent = 0
+                self.done = 0
+                self.updates = []
+                self.outbox = []
+            t = threading.Thread(target=self._worker, args=(proc,))
+            t.daemon = True
+            t.start()
+            log("speaker started")
+        except Exception as e:
+            self.proc = None
+            log("could not start speaker: " + str(e))
+
+    def _worker(self, proc):
+        """Background thread: feeds the helper and reads its progress."""
+        last_read = 0.0
+        while True:
+            with self.lock:
+                if self.proc is not proc:
+                    break
+                item = self.outbox.pop(0) if self.outbox else None
+            if item is not None:
+                try:
+                    proc.stdin.write(item)
+                    proc.stdin.flush()
+                except Exception as e:
+                    log("speaker pipe broken: " + str(e))
+                    with self.lock:
+                        if self.proc is proc:
+                            self.proc = None
+                    break
+            now = time.time()
+            if now - last_read > 0.15:
+                last_read = now
+                try:
+                    with open(STATE_FILE, "r", encoding="utf-8-sig") as f:
+                        raw = f.read()
+                    parts = raw.split("\t", 1)
+                    done = int(parts[0].strip() or 0)
+                    with self.lock:
+                        self.ready = True
+                        if done > self.done and len(parts) > 1 and parts[1].strip():
+                            self.updates.append((done, parts[1].strip()))
+                        if done > self.done:
+                            self.done = done
+                except Exception:
+                    pass
+                if proc.poll() is not None:
+                    log("speaker exited")
+                    with self.lock:
+                        if self.proc is proc:
+                            self.proc = None
+                    break
+            self.wake.wait(0.1)
+            self.wake.clear()
+
+    def stop(self):
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            self.outbox = []
+        self.wake.set()
+        if proc:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def take_updates(self):
+        with self.lock:
+            u, self.updates = self.updates, []
+        return u
+
+    @staticmethod
+    def estimate(text):
+        words = len(text.split())
+        return 0.5 + words / 2.7
+
+    def busy(self, now):
+        """Never blocks: only looks at what the background thread recorded."""
+        if now < self.min_end:
+            return True
+        with self.lock:
+            proc, done, sent = self.proc, self.done, self.sent
+        if proc is None:
+            return now < self.est_end
+        if done >= sent:
+            return False
+        if not self.ready:
+            # still loading its voice model (Chatterbox can take a minute on first start)
+            if now - self.started_at < 170:
+                return True
+        # Watchdog: the helper hasn't started the last line for far too long.
+        limit = self.est_end - self.last_send + 30.0 + (self.cfg.ai_timeout if self.cfg.ai_enabled else 0.0)
+        if now - self.last_send > limit:
+            log("speaker not responding - restarting it")
+            self.stop()
+            self.restarts += 1
+            if self.restarts <= 3:
+                self.start()
+            return False
+        return True
+
+    def speak(self, text, now, ctx="", prio=20, who="lead", mood=1):
+        """Queues a line for the background thread. Returns its sequence number (0 if no voice)."""
+        dur = self.estimate(text)
+        self.est_end = now + dur
+        self.last_send = now
+        with self.lock:
+            running = self.proc is not None
+        self.min_end = now + (0.3 if running else dur)
+        if not running:
+            return 0
+        msg = json.dumps({"text": text.replace("\n", " "), "ctx": ctx, "prio": prio,
+                          "who": who, "mood": mood})
+        with self.lock:
+            self.outbox.append((msg + "\n").encode("utf-8"))
+            self.sent += 1
+            seq = self.sent
+        self.wake.set()
+        return seq
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+class Car(object):
+    @property
+    def short(self):
+        """Full name on first mention (and after a while), surname otherwise."""
+        now = time.time()
+        if self.name != self.surname and now - self.last_full > 150:
+            self.last_full = now
+            return self.name
+        return self.surname or self.name
+
+    def __init__(self, idx):
+        self.idx = idx
+        self.raw_name = None
+        self.name = ""
+        self.surname = ""
+        self.last_full = -999.0     # when the full name was last used
+        self.pos = 0
+        self.spline = 0.0
+        self.lap = 0
+        self.speed = 0.0
+        self.in_pit = False
+        self.last = 0
+        self.seen_lap = 0          # lap count already commented on (timed sessions)
+        self.seen_best = 0
+        self.laps_done_session = 0
+        self.lap_seen_at = None
+        self.start_pos = None
+        self.race_seen_lap = None
+        self.out_at = 0.0
+        self.push_called = False
+        self.best = 0
+        self.dist = 0.0
+        self.avg_ms = 0.0          # average speed m/s (EMA)
+        self.max_speed = 0.0
+        self.slow_since = None
+        self.last_slow_call = -999.0
+        self.spd_hist = []
+        self.crossed0 = False
+        self.fast_at = -999.0
+        self.inc_state = None
+        self.inc_at = 0.0
+        self.inc_pos = 0
+        self.last_inc_call = -999.0
+        self.hard_decel = -999.0
+        self.stop_since = None
+        self.last_stop_call = -999.0
+        self.pit_changed = -999.0
+        self.finished = False
+        self.gap_hist = []         # (time, gap to car ahead)
+
+
+class Line(object):
+    def __init__(self, text, prio, now, ttl, key, speech, who="lead", mood=1):
+        self.who = who
+        self.mood = mood
+        self.follow = None
+        self.text = text
+        self.speech = speech or text
+        self.prio = prio
+        self.created = now
+        self.expire = now + ttl
+        self.key = key
+
+
+# ---------------------------------------------------------------------------
+# The commentator brain
+# ---------------------------------------------------------------------------
+class Commentator(object):
+    def __init__(self, cfg, voice, on_line=None):
+        self.cfg = cfg
+        self.voice = voice
+        self.on_line = on_line
+        self.session_info = SessionInfo()
+        self.queue = []
+        self.history = []
+        self.last_spoken = 0.0
+        self.last_templates = {}
+        self.tmap = None
+        self.tmap_key = None
+        self.say_who = "lead"
+        self.tick_acc = 0.0
+        self.reset()
+
+    # -- state ------------------------------------------------------------
+    def reset(self):
+        self.cars = {}
+        self.session = -2
+        self.total_laps = 0
+        self.track_len = 5000.0
+        self.track_name = ""
+        self.phase = "unknown"      # unknown, grid, racing, finished
+        self.pending_inc = []
+        self.last_colour = -999.0
+        self.calm_until = 0.0
+        self.last_yellow = -999.0
+        self.race_start_t = 0.0
+        self.intro_done = False
+        self.confirmed_order = None
+        self.cand_order = None
+        self.cand_since = 0.0
+        self.leader_lap = None
+        self.leader_idx = None
+        self.overall_best = 0
+        self.best_seeded = False
+        self.last_overtake_call = -999.0
+        self.pair_battle = {}       # (a,b) -> since
+        self.pair_called = {}       # (a,b) -> time
+        self.top_speed = (0.0, None)
+        self.finish_count = 0
+        self.last_filler = 0.0
+        self.queue = []
+        self.time_left = -1.0
+        self.time_calls = set()
+        self.out_calls = 0
+        self.last_out_call = -999.0
+        self.pole_idx = None
+        self.session_len = -1.0
+        self.last_filler_opt = None
+        self.final_done = False
+        self.flag_at = None
+        self.last_rundown = 0.0
+        self.top_word = "pole"
+
+    # -- speech queue -------------------------------------------------------
+    def pick(self, key, options):
+        """Random template, avoiding the one used last time for this key."""
+        last = self.last_templates.get(key)
+        choices = [o for o in options if o != last] or options
+        t = random.choice(choices)
+        self.last_templates[key] = t
+        return t
+
+    def say(self, text, prio=20, ttl=10.0, key=None, speech=None, now=None, who=None, mood=None):
+        now = time.time() if now is None else now
+        who = who or self.say_who
+        if not self.cfg.two_voices:
+            who = "lead"
+        if mood is None:
+            # how excited the delivery is: 0 calm, 1 normal, 2 excited, 3 huge
+            mood = 3 if prio >= 85 else 2 if prio >= 65 else 1 if prio >= 30 else 0
+            if who == "colour":
+                mood = min(mood, 2)
+        if mood >= 3 and who == "lead" and random.random() < 0.45 and not re.match(
+                r"(Oh|Wow|Look|What|Yes|Ooh|Whoa|And|There's|Big|Contact|Carnage|Chequered|Green|Great|Lights)\b", text):
+            lead_in = random.choice(["Oh! ", "Wow! ", "Ohh, ", "Oh, my! "])
+            text = lead_in + text[:1].lower() + text[1:] if text[:2] != "I " else lead_in + text
+            speech = (lead_in + speech[:1].lower() + speech[1:]) if speech else speech
+        text = fix_caps(text)
+        speech = fix_caps(speech) if speech else speech
+        if prio <= 12 and text in [h[1] for h in self.history[-10:]]:
+            return
+        if key is not None:
+            self.queue = [l for l in self.queue if l.key != key]
+        self.queue.append(Line(text, prio, now, ttl, key, speech, who, mood))
+
+    def pump(self, now):
+        self.queue = [l for l in self.queue if l.expire > now]
+        busy = self.voice.busy(now)
+        self.apply_spoken_updates()
+        if not self.queue or busy:
+            return
+        self.queue.sort(key=lambda l: (-l.prio, l.created))
+        line = self.queue.pop(0)
+        ctx = ""
+        if self.cfg.ai_enabled:
+            try:
+                ctx = self.race_context()
+            except Exception as e:
+                log("context error: " + repr(e))
+        seq = self.voice.speak(line.speech, now, ctx, line.prio, line.who, line.mood)
+        self.last_line = line
+        self.last_spoken = now
+        self.history.append([seq, line.text])
+        self.history = self.history[-20:]
+        if not self.cfg.ai_enabled or seq == 0:
+            self.write_log(line.text)
+        if self.on_line:
+            self.on_line(line.text)
+        if line.follow:
+            self.do_react(*(line.follow + (now,)))
+
+    def write_log(self, text):
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%H:%M:%S ") + text + "\n")
+        except Exception:
+            pass
+
+    def apply_spoken_updates(self):
+        """In AI mode, replace the template line with what was actually said."""
+        updates = self.voice.take_updates()
+        changed = False
+        for seq, text in updates:
+            for h in self.history:
+                if h[0] == seq:
+                    h[1] = text
+                    changed = True
+            if self.cfg.ai_enabled:
+                self.write_log(text)
+        if changed and self.on_line:
+            self.on_line(None)
+
+    def race_context(self):
+        """Short factual summary of the race for the AI commentator."""
+        order = self.order()
+        if not order:
+            return ""
+        kind = {SESSION_PRACTICE: "Practice", SESSION_QUALIFY: "Qualifying"}.get(self.session, "Race")
+        parts = ["{0} at {1}.".format(kind, self.track_name)]
+        leader = self.cars[order[0]]
+        if kind == "Race":
+            if self.phase == "grid":
+                parts.append("Cars are on the grid, race not started.")
+            elif self.phase == "finished":
+                parts.append("The leader has taken the chequered flag.")
+            elif self.total_laps:
+                parts.append("Lap {0} of {1}.".format(min(leader.lap + 1, self.total_laps), self.total_laps))
+            else:
+                parts.append("Lap {0}.".format(leader.lap + 1))
+            rows = []
+            for p, idx in enumerate(order[:6]):
+                c = self.cars[idx]
+                row = "{0}. {1}".format(p + 1, c.name)
+                if p > 0 and self.phase == "racing":
+                    ahead = self.cars[order[p - 1]]
+                    if ahead.dist - c.dist > 1.0:
+                        row += " (lapped)"
+                    else:
+                        row += " (+{0:.1f}s to car ahead)".format(self.gap_seconds(order[p - 1], idx))
+                if c.in_pit:
+                    row += " [in pit lane]"
+                rows.append(row)
+            parts.append("Top of the order: " + "; ".join(rows) + ".")
+            parts.append("{0} cars in the race.".format(len(order)))
+        else:
+            timed = sorted([c for c in self.cars.values() if c.best > 0], key=lambda c: c.best)[:5]
+            if timed:
+                parts.append("Timesheet: " + "; ".join(
+                    "{0}. {1} {2}".format(i + 1, c.name, fmt_laptime(c.best)[0]) for i, c in enumerate(timed)) + ".")
+        if self.focused in self.cars:
+            f = self.cars[self.focused]
+            where = ""
+            if self.focused in order and kind == "Race":
+                where = ", running {0}".format(ordinal(order.index(self.focused)))
+            parts.append("The camera is following {0}{1}.".format(f.name, where))
+        if self.overall_best > 0 and kind == "Race":
+            parts.append("Fastest lap so far: {0}.".format(fmt_laptime(self.overall_best)[0]))
+        return " ".join(parts)
+
+    # -- reading telemetry ----------------------------------------------------
+    def read(self, now, dt):
+        status, session, total, time_left = self.session_info.read()
+        self.status = status
+        if session != self.session:
+            if self.session != -2:
+                log("session changed {0} -> {1}".format(self.session, session))
+            self.reset()
+            self.session = session
+            try:
+                self.track_name = pretty_track(ac.getTrackName(0), ac.getTrackConfiguration(0))
+            except Exception:
+                self.track_name = "the circuit"
+            self.start_trackmap()
+        self.total_laps = total
+        self.time_left = time_left
+        try:
+            tl = float(ac.getTrackLength(0))
+            if tl > 100:
+                self.track_len = tl
+        except Exception:
+            pass
+
+        try:
+            self.focused = ac.getFocusedCar()
+        except Exception:
+            self.focused = 0
+
+        count = ac.getCarsCount()
+        seen = set()
+        for i in range(count):
+            try:
+                if not ac.isConnected(i):
+                    continue
+                name = ac.getDriverName(i)
+            except Exception:
+                continue
+            if not name:
+                continue
+            seen.add(i)
+            c = self.cars.get(i)
+            is_new = c is None
+            if c is None:
+                c = Car(i)
+                self.cars[i] = c
+            if c.raw_name != name:
+                c.raw_name = name
+                c.name = clean_name(name)
+                parts = c.name.split()
+                c.surname = parts[-1] if parts else c.name
+            c.spline = ac.getCarState(i, acsys.CS.NormalizedSplinePosition)
+            c.lap = int(ac.getCarState(i, acsys.CS.LapCount))
+            c.speed = ac.getCarState(i, acsys.CS.SpeedKMH)
+            c.best = int(ac.getCarState(i, acsys.CS.BestLap))
+            c.last = int(ac.getCarState(i, acsys.CS.LastLap))
+            if is_new:
+                c.seen_lap = c.lap
+                c.seen_best = c.best
+            c.pos = ac.getCarRealTimeLeaderboardPosition(i)
+            in_pit = bool(ac.isCarInPitline(i))
+            if in_pit != c.in_pit and not is_new:
+                c.pit_changed = now
+            c.in_pit = in_pit
+            sp = c.spline
+            if c.lap == 0:
+                if 0.0 <= sp < 0.3:
+                    c.crossed0 = True       # past the start line on lap 0
+                elif sp > 0.5 and not c.crossed0:
+                    sp -= 1.0               # still behind the start line
+            c.dist = c.lap + sp
+            ms = c.speed / 3.6
+            if not c.in_pit and ms > 5:
+                c.avg_ms = ms if c.avg_ms <= 0 else c.avg_ms * 0.99 + ms * 0.01
+            if self.phase == "racing" and not c.in_pit and c.speed > c.max_speed:
+                c.max_speed = c.speed
+                if c.speed > self.top_speed[0]:
+                    self.top_speed = (c.speed, i)
+        for i in list(self.cars.keys()):
+            if i not in seen:
+                del self.cars[i]
+
+        # de-duplicate surnames
+        counts = {}
+        for c in self.cars.values():
+            counts[c.surname] = counts.get(c.surname, 0) + 1
+        for c in self.cars.values():
+            if counts.get(c.surname, 0) > 1:
+                c.surname = c.name
+
+    def order(self):
+        return [c.idx for c in sorted(self.cars.values(), key=lambda c: (c.pos, -c.dist))]
+
+    def gap_seconds(self, ahead, behind):
+        a, b = self.cars[ahead], self.cars[behind]
+        laps = a.dist - b.dist
+        meters = laps * self.track_len
+        v = b.avg_ms if b.avg_ms > 15 else max(b.speed / 3.6, 25.0)
+        return max(0.0, meters / v)
+
+    def start_trackmap(self):
+        """Builds the corner map in the background (no hitch at session start)."""
+        try:
+            track, layout = ac.getTrackName(0), ac.getTrackConfiguration(0)
+        except Exception:
+            return
+        key = (track, layout)
+        if key == self.tmap_key and self.tmap is not None:
+            return
+        self.tmap = None
+        self.tmap_key = key
+
+        def work():
+            try:
+                tm = trackmap.TrackMap().load(trackmap.track_folder(AC_ROOT, track, layout))
+                if self.tmap_key == key:
+                    self.tmap = tm
+                log("track map ready: {0} corners ({1})".format(
+                    len(tm.corners), ", ".join(c.name for c in tm.corners)))
+            except Exception as e:
+                log("track map failed: " + repr(e))
+        t = threading.Thread(target=work)
+        t.daemon = True
+        t.start()
+
+    def where(self, idx):
+        """'into Eau Rouge', 'at Turn 4'... or '' when unknown."""
+        tm = self.tmap
+        if tm is None or not tm.ok or idx not in self.cars:
+            return ""
+        try:
+            return tm.where(self.cars[idx].spline)
+        except Exception:
+            return ""
+
+    REACTIONS = {
+        "lead": ["That's the move we've been waiting for! {A} had been stalking for a while.",
+                 "Superb! {A} timed that perfectly, {B} had no answer.",
+                 "Well, that changes everything at the front. {B} will have to regroup now.",
+                 "Brave, decisive, exactly what you need to lead a race. Lovely from {A}."],
+        "pass": ["Nicely done. {A} set that up beautifully.",
+                 "{B} will be disappointed with that, left the door wide open.",
+                 "That was coming. {A} has been quicker for a little while now.",
+                 "Clean and fair, that's how you do it.",
+                 "{A} is on a charge, you can see the confidence building.",
+                 "Good, hard racing. Nothing {B} could really do there."],
+        "contact": ["Ooh, I think that's a racing incident, both wanted the same bit of tarmac.",
+                    "That's going to sting. The stewards might want a look at that one.",
+                    "Hmm, {A} and {B} will both be checking for damage now.",
+                    "That was always on the cards, they'd been so close for so long."],
+        "off": ["That's a costly mistake. {A} had been driving so well too.",
+                "You never want to see that. Lost the rear, and a lot of time with it.",
+                "Just a little too ambitious there from {A}.",
+                "That'll hurt. Every second counts out there."],
+        "stopped": ["Oh, that doesn't look good for {A}. Not good at all.",
+                    "Hopefully {A} can get going again, but it looks serious."],
+        "multi": ["Oh, what a mess! Cars everywhere, you just hope everyone's alright.",
+                  "That's carnage! This changes the whole race."],
+        "win": ["What a performance from {A}. Thoroughly deserved.",
+                "Fantastic drive from {A}, controlled it beautifully.",
+                "{A} made that look easy, and believe me, it wasn't."],
+        "battle": ["{B} is clearly quicker, it's just a case of finding the gap.",
+                   "This could go on for a while, {A} is placing the car perfectly.",
+                   "You can see {B} probing, looking for any little mistake."],
+        "pole": ["What a lap! {A} found time everywhere.",
+                 "That's a stunner. {B} will have to dig deep to answer that.",
+                 "Everything came together on that lap for {A}."],
+    }
+    CHANCE = {"lead": 1.0, "pass": 0.45, "contact": 0.9, "off": 0.7, "stopped": 0.7,
+              "multi": 1.0, "win": 1.0, "pole": 0.7, "battle": 0.35}
+
+    def react(self, kind, prio, chance=None, **names):
+        """Attach a possible reaction from the second commentator to the call just queued.
+        It is decided only when that call is actually spoken (see pump)."""
+        if self.queue and self.queue[-1].who == "lead":
+            self.queue[-1].follow = (kind, prio, chance, names)
+
+    def do_react(self, kind, prio, chance, names, now):
+        if not self.cfg.voice_enabled:
+            return
+        solo = not self.cfg.two_voices     # one commentator: the lead adds the reaction, a bit less often
+        gap = (14 if self.cfg.detail >= 3 else 25) * (2 if solo else 1)
+        if now - self.last_colour < gap and kind not in ("win", "multi", "lead", "contact"):
+            return
+        p = self.CHANCE.get(kind, 0.4) if chance is None else chance
+        if random.random() > (p * 0.6 if solo and kind not in ("win", "multi") else p):
+            return
+        opts = [o for o in self.REACTIONS.get(kind, []) if all(("{" + k + "}") not in o or k in names for k in "AB")]
+        if not opts:
+            return
+        self.last_colour = now
+        t = self.pick("react_" + kind, opts)
+        self.say(t.format(**names), prio + 30, 8, key="react", now=now, who="lead" if solo else "colour", mood=min(2, max(1, self.last_line.mood)))
+
+    def nm(self, idx):
+        return self.cars[idx].short
+
+    # -- main tick --------------------------------------------------------------
+    def update(self, dt):
+        now = time.time()
+        self.tick_acc += dt
+        if self.tick_acc >= 0.1:
+            self.tick_acc = 0.0
+            try:
+                self.read(now, dt)
+                if self.cars and (self.status in (-1, STATUS_LIVE)):
+                    self.analyse(now)
+            except Exception as e:
+                log("tick error: " + repr(e))
+        self.pump(now)
+
+    def analyse(self, now):
+        order = self.order()
+        if not order:
+            return
+        if self.session in (SESSION_RACE, -1):
+            self.race_logic(now, order)
+        else:
+            self.timed_session_logic(now, order)
+
+    # =========================================================================
+    # RACE
+    # =========================================================================
+    def race_logic(self, now, order):
+        leader = self.cars[order[0]]
+        moving = [c for c in self.cars.values() if c.speed > 15 and not c.in_pit]
+
+        if self.phase == "unknown":
+            if leader.lap == 0 and not moving:
+                self.phase = "grid"
+            else:
+                self.phase = "racing"
+                self.race_start_t = now - 60
+                self.join_mid_race(now, order)
+            self.confirmed_order = order
+            self.leader_lap = leader.lap
+            self.leader_idx = order[0]
+            self.seed_bests()
+
+        if self.phase == "grid":
+            if not self.intro_done:
+                self.intro_done = True
+                self.grid_intro(now, order)
+            if leader.lap == 0 and len(moving) >= max(1, len(self.cars) // 3):
+                self.phase = "racing"
+                self.race_start_t = now
+                self.queue = [l for l in self.queue if l.prio >= 100]
+                t = self.pick("start", [
+                    "Lights out, and away we go!",
+                    "And it's lights out! Away they go here at {track}!",
+                    "Green light! And we are racing at {track}!",
+                    "Here we go, lights out, and a clean getaway from the front!",
+                ])
+                self.say(t.format(track=self.track_name), 100, 6, now=now)
+                self.confirmed_order = order
+                for p, idx in enumerate(order):
+                    self.cars[idx].start_pos = p
+            return
+
+        if self.phase == "finished":
+            self.check_finishers(now, order)
+            return
+
+        self.check_overtakes(now, order)
+        self.check_pits(now)
+        self.check_incidents(now, True)
+        self.check_laps(now, order)
+        self.check_fastest(now, race=True)
+        self.check_focus_lap(now, order)
+        self.check_battles(now, order)
+        self.filler(now, order)
+
+    def check_focus_lap(self, now, order):
+        f = self.cars.get(self.focused)
+        if f is None:
+            return
+        if f.race_seen_lap is None:
+            f.race_seen_lap = f.lap
+            return
+        if f.lap <= f.race_seen_lap:
+            return
+        f.race_seen_lap = f.lap
+        if self.cfg.detail < 3 or f.last <= 0 or f.in_pit or self.phase != "racing" \
+                or f.idx not in order or (self.total_laps and f.lap >= self.total_laps):
+            return
+        p = order.index(f.idx)
+        disp, spoken = fmt_laptime(f.last)
+        pb = " That's a personal best." if f.best > 0 and f.last <= f.best and f.lap >= 2 else ""
+        parts = []
+        if p > 0:
+            g = self.gap_seconds(order[p - 1], f.idx)
+            if g < 30:
+                parts.append("{0} behind {1}".format(fmt_gap(g), self.nm(order[p - 1])))
+        if p < len(order) - 1:
+            g = self.gap_seconds(f.idx, order[p + 1])
+            if g < 30:
+                parts.append("{0} ahead of {1}".format(fmt_gap(g), self.nm(order[p + 1])))
+        gaps = (", " + ", and ".join(parts)) if parts else ""
+        t = "{F}, a {T} that lap.{PB} Running {P}{GAPS}."
+        self.say(t.format(F=f.short, T=disp, PB=pb, P=ordinal(p), GAPS=gaps), 32, 15,
+                 key="focuslap", speech=t.format(F=f.short, T=spoken, PB=pb, P=ordinal(p), GAPS=gaps), now=now)
+
+    def grid_intro(self, now, order):
+        n = len(order)
+        pole = self.nm(order[0])
+        laps = (" over {0} laps".format(self.total_laps) if self.total_laps else "")
+        t = self.pick("intro", [
+            "Welcome to {track}. {n} cars on the grid, and {pole} starts from pole position.",
+            "Hello and welcome to {track}! {n} drivers ready to go{laps}, {pole} on pole.",
+        ])
+        self.say(t.format(track=self.track_name, n=n, pole=pole, laps=laps), 95, 30, now=now)
+        if n > 1:
+            self.say("Alongside on the front row, {0}.".format(self.nm(order[1])), 90, 30, now=now)
+        if self.focused in self.cars and self.focused not in order[:2]:
+            fp = order.index(self.focused) if self.focused in order else 0
+            self.say("{0} lines up in {1}.".format(self.nm(self.focused), ordinal(fp)), 85, 30, now=now)
+        if self.cfg.detail >= 3 and n > 2:
+            self.grid_rundown(now, order)
+
+    def order_rundown(self, idxs, opener, prio, ttl, key, now):
+        """Read a whole running order / timesheet, five names per line."""
+        names = [self.nm(x) for x in idxs]
+        if len(names) < 2:
+            return
+        first = names[:5]
+        self.say("{0} {1} leads, from {2}.".format(opener, first[0], join_names(first[1:])),
+                 prio, ttl, key=(key, 0), now=now)
+        for start in range(5, len(names), 5):
+            chunk = names[start:start + 5]
+            end = start + len(chunk) - 1
+            span = ordinal(start) if len(chunk) == 1 else "{0} to {1}".format(ordinal(start), ordinal(end))
+            self.say("Then {0}, {1}.".format(join_names(chunk), span), prio - 1, ttl,
+                     key=(key, start), now=now)
+
+    def grid_rundown(self, now, order):
+        """Read out the whole grid, two rows per line."""
+        rows = [order[i:i + 2] for i in range(2, len(order), 2)]       # row 2 onwards
+        prio = 88
+        for i in range(0, len(rows), 2):
+            parts = []
+            for r_i, row in enumerate(rows[i:i + 2]):
+                row_no = i + r_i + 2
+                names = " and ".join(self.nm(x) for x in row)
+                parts.append("row {0}, {1}".format(ROW_WORDS.get(row_no, str(row_no)), names))
+            text = "On " + "; ".join(parts) + "."
+            self.say(text, prio, 90, key=("grid", i), now=now)
+            prio -= 1
+
+    def join_mid_race(self, now, order):
+        leader = self.cars[order[0]]
+        lap = leader.lap + 1
+        laps = (" of {0}".format(self.total_laps) if self.total_laps else "")
+        self.say("Welcome to {0}, we join the action on lap {1}{2}. {3} leads the way.".format(
+            self.track_name, lap, laps, leader.short), 60, 20, now=now)
+
+    def seed_bests(self):
+        bests = [c.best for c in self.cars.values() if c.best > 0]
+        self.overall_best = min(bests) if bests else 0
+        self.best_seeded = True
+
+    # -- overtakes --------------------------------------------------------------
+    def check_overtakes(self, now, order):
+        if self.confirmed_order is None:
+            self.confirmed_order = order
+            return
+        if order == self.confirmed_order:
+            self.cand_order = None
+            return
+        if order != self.cand_order:
+            self.cand_order = order
+            self.cand_since = now
+            return
+        if now - self.cand_since < 1.0:
+            return
+        old = self.confirmed_order
+        self.confirmed_order = order
+        self.cand_order = None
+
+        old_pos = dict((idx, i) for i, idx in enumerate(old))
+        new_pos = dict((idx, i) for i, idx in enumerate(order))
+        passes = []
+        for a in order:
+            if a not in old_pos:
+                continue
+            for b in order:
+                if b == a or b not in old_pos:
+                    continue
+                if new_pos[a] < new_pos[b] and old_pos[a] > old_pos[b]:
+                    passes.append((a, b))
+        real = []
+        for a, b in passes:
+            ca, cb = self.cars[a], self.cars[b]
+            if ca.in_pit or cb.in_pit or now - cb.pit_changed < 8 or now - ca.pit_changed < 8:
+                continue
+            gap_m = abs(ca.dist - cb.dist) * self.track_len
+            if gap_m > 250:
+                continue
+            real.append((a, b))
+        if not real:
+            return
+
+        lap1 = self.cars[order[0]].lap == 0 and now - self.race_start_t < 120
+        chaos_limit = 6 if self.cfg.detail >= 3 else 3
+        if len(real) > chaos_limit:
+            t = self.pick("chaos", [
+                "Positions changing all over the place!",
+                "It's chaos out there, cars swapping places everywhere!",
+                "A huge shuffle in the order!",
+            ])
+            self.say(t, 55, 4, key="chaos", now=now)
+            # still call a lead change
+            real = [p for p in real if new_pos[p[0]] == 0]
+            if not real:
+                return
+
+        real.sort(key=lambda p: new_pos[p[0]])
+        limit = {1: 1, 2: 2, 3: 4}[self.cfg.detail]
+        for a, b in real[:limit]:
+            self.announce_pass(a, b, new_pos[a], now, lap1)
+
+    def announce_pass(self, a, b, p, now, lap1):
+        ca, cb = self.cars[a], self.cars[b]
+        A, B = ca.short, cb.short
+        focus = self.focused in (a, b)
+        loc = self.where(a)
+        L = (" " + loc) if loc else ""
+        if p == 0:
+            t = self.pick("lead", [
+                    "Oh, and {A} takes the lead{L}! Past {B} and into first place!",
+                    "There's a new leader! {A} gets by {B}{L}, what a move!",
+                    "{A} goes through on {B}{L}, and that's the lead of the race!",
+                    "Look at this! {A} sweeps past {B}{L}, and {A} leads!",
+            ])
+            prio = 90
+        elif cb.speed < 60 and ca.speed - cb.speed > 40:
+            t = self.pick("slowpass", [
+                "{A} gets past the slowing {B}{L}, up to {P}.",
+                "{B} is a sitting duck, {A} goes by{L} for {P}.",
+            ])
+            prio = 50
+        elif p <= 2:
+            t = self.pick("podium", [
+                    "{A} moves up to {P}, past {B}{L}!",
+                    "Great move{L}! {A} takes {P} away from {B}.",
+                    "{A} is through on {B}{L}, and that's {P} now.",
+                    "And {B} can't hold on{L}, {A} grabs {P}!",
+            ])
+            prio = 70
+        else:
+            t = self.pick("pass", [
+                    "{A} gets by {B}{L} for {P}.",
+                    "{A} makes the move stick on {B}{L}, up into {P}.",
+                    "And {A} is through{L}, {B} drops back to {P1}.",
+                    "Nice bit of overtaking{L} from {A}, on {B}.",
+                    "{A} goes past {B}{L}, now running {P}.",
+                    "There's a change of places{L}, {A} ahead of {B} for {P}.",
+                    "{B} leaves the door open{L} and {A} says thank you very much.",
+            ])
+            prio = 45
+        if focus:
+            prio += 25
+        if self.cfg.detail < 3 and not focus and p > 2 and now - self.last_overtake_call < 4:
+            return
+        if lap1 and p > 2 and not focus:
+            prio -= 10
+        self.last_overtake_call = now
+        text = t.format(A=A, B=B, P=ordinal(p), P1=ordinal(p + 1), L=L)
+        ttl = 10 if self.cfg.detail >= 3 else 6
+        self.say(text, prio, ttl if p > 0 else 12, key=("pass", a), now=now)
+        self.react("lead" if p == 0 else "pass", prio, A=ca.surname or ca.name, B=cb.surname or cb.name)
+
+    # -- pits -------------------------------------------------------------------
+    def check_pits(self, now):
+        if now - self.race_start_t < 15:
+            return
+        order = self.order()
+        for c in self.cars.values():
+            if c.pit_changed == now:
+                p = order.index(c.idx)
+                focus = c.idx == self.focused
+                if c.in_pit:
+                    t = self.pick("pitin", [
+                        "{A} peels into the pit lane from {P}.",
+                        "{A} is coming into the pits.",
+                        "In comes {A}, pitting from {P}.",
+                    ])
+                    prio = 40 + (25 if focus else 0) + (15 if p < 3 else 0)
+                else:
+                    t = self.pick("pitout", [
+                        "{A} rejoins the race in {P}.",
+                        "{A} is back out on track, {P}.",
+                    ])
+                    prio = 30 + (25 if focus else 0)
+                self.say(t.format(A=c.short, P=ordinal(p)), prio, 10, key=("pit", c.idx), now=now)
+
+    # -- slow cars / incidents --------------------------------------------------
+    # -- incidents: spins, offs, contact, stopped cars ---------------------------
+    def check_incidents(self, now, race):
+        """Spots sudden losses of speed against the expected racing speed at that
+        point of the track, cars going backwards, contact between neighbours and
+        cars stopped on track. Groups events within a second into one call."""
+        if race and (self.phase not in ("racing", "finished") or now - self.race_start_t < 4):
+            return
+        tm = self.tmap if (self.tmap is not None and self.tmap.ok and self.tmap.ref) else None
+        L = (tm.length if tm is not None and tm.length else 4000.0)
+        # Grid, formation lap, red flag: lots of cars crawling is normal, not an incident.
+        on_track = [c for c in self.cars.values() if not c.in_pit and not c.finished]
+        crawling = [c for c in on_track if c.speed < 20]
+        if on_track and len(crawling) >= max(3, len(on_track) * 0.3):
+            self.calm_until = now + 8
+        if now < self.calm_until:
+            self.pending_inc = []
+            for c in self.cars.values():
+                c.spd_hist = []
+                c.inc_state = None
+                c.stop_since = None
+            return
+        for c in self.cars.values():
+            if c.spd_hist and abs(c.dist - c.spd_hist[-1][2]) > 0.2:
+                c.spd_hist = []             # teleport / lap counter jump: start over
+            c.spd_hist.append((now, c.speed, c.dist))
+            while c.spd_hist and now - c.spd_hist[0][0] > 2.5:
+                c.spd_hist.pop(0)
+            if c.in_pit or c.finished or (now - c.pit_changed < 6):
+                c.inc_state = None
+                c.stop_since = None
+                continue
+            exp = tm.expected_speed_kmh(c.spline) if tm is not None else 0.0
+            recent = [h for h in c.spd_hist if now - h[0] <= 1.2]
+            peak = max(h[1] for h in recent) if recent else c.speed
+            drop = peak - c.speed
+            c.hard_decel = (drop > 45 and (exp <= 0 or c.speed < exp * 0.75)) and now or c.hard_decel
+            kind = None
+            if c.inc_state is None:
+                if tm is not None:
+                    if drop > 70 and c.speed < exp * 0.55 and c.speed < exp - 40:
+                        kind = "moment"
+                elif drop > 90 and c.speed < 60:
+                    kind = "moment"
+                if (max(h[2] for h in c.spd_hist) - c.dist) * L > 6:
+                    kind = "spin"
+            elif c.inc_state == "moment" and now - c.inc_at < 3 and (max(h[2] for h in c.spd_hist) - c.dist) * L > 6:
+                # it was a spin after all: upgrade the call if not said yet
+                c.inc_state = "spin"
+                self.pending_inc = [(t, i, ("spin" if i == c.idx else k), s) for t, i, k, s in self.pending_inc]
+            # stopped on track
+            if c.speed > 60:
+                c.fast_at = now
+            if c.speed < 8 and now - c.fast_at < 30:
+                if c.stop_since is None:
+                    c.stop_since = now
+                elif now - c.stop_since > 4 and c.inc_state != "stopped" and now - c.last_stop_call > 60:
+                    c.last_stop_call = now
+                    c.inc_state = "stopped"
+                    c.inc_at = now
+                    c.inc_pos = c.pos
+                    self.pending_inc.append((now, c.idx, "stopped", c.spline))
+                    continue
+            else:
+                c.stop_since = None
+            if kind and now - c.last_inc_call > 25:
+                c.inc_state = kind
+                c.inc_at = now
+                c.inc_pos = c.pos
+                self.pending_inc.append((now, c.idx, kind, c.spline))
+            # back up to speed: "rejoins"
+            if c.inc_state in ("moment", "spin", "stopped") and now - c.inc_at > 2:
+                ok_speed = (exp * 0.8) if exp > 0 else 90
+                if c.speed > ok_speed and c.speed > 50:
+                    self.call_rejoin(c, now, race)
+                    c.inc_state = None
+                elif now - c.inc_at > 90:
+                    c.inc_state = None
+        # announce grouped incidents after a short wait
+        if self.pending_inc and now - self.pending_inc[0][0] > 0.9:
+            batch, self.pending_inc = self.pending_inc, []
+            self.call_incident(batch, now, race, L)
+
+    def call_incident(self, batch, now, race, L):
+        seen, items = set(), []
+        if len(batch) > 1 and any(k != "stopped" for _, _, k, _ in batch):
+            batch = [b for b in batch if b[2] != "stopped"]
+        for t, idx, kind, sp in batch:
+            if idx in seen or idx not in self.cars:
+                continue
+            seen.add(idx)
+            items.append((idx, kind, sp))
+        if not items:
+            return
+        for idx, _, _ in items:
+            self.cars[idx].last_inc_call = now
+        tm = self.tmap
+        idx, kind, sp = items[0]
+        c = self.cars[idx]
+        loc = tm.where(sp) if (tm is not None and tm.ok) else ""
+        LOC = (" " + loc) if loc else ""
+        focus = any(i == self.focused for i, _, _ in items)
+        top = min(self.cars[i].pos for i, _, _ in items) if race else 99
+        prio = (75 if race else 55) + (20 if focus else 0) + (10 if top <= 3 else 0)
+        A = c.short
+        # several cars at once, or a neighbour also braked hard: contact
+        others = [i for i, _, _ in items[1:]]
+        if not others and kind != "stopped":
+            for o in self.cars.values():
+                if o.idx == idx or o.in_pit:
+                    continue
+                if abs(o.dist - c.dist) * L < 30 and now - o.hard_decel < 1.8:
+                    others.append(o.idx)
+                    break
+        if len(others) >= 2:
+            names = join_names([A] + [self.cars[i].short for i in others[:3]])
+            t = self.pick("multi", [
+                "Oh, there's chaos{LOC}! {N} all caught up in it!",
+                "Big trouble{LOC}! {N} are all involved, that's a mess!",
+                "Carnage{LOC}! {N}, cars everywhere!",
+            ])
+            self.say(t.format(LOC=LOC, N=names), prio + 10, 10, key="incident", now=now)
+            self.react("multi", prio + 10, chance=1.0)
+            self.yellow_note(now, loc)
+            return
+        if others:
+            B = self.cars[others[0]].short
+            t = self.pick("contact", [
+                "Contact{LOC}! {A} and {B} have touched!",
+                "Oh, they've made contact{LOC}, {A} and {B}! Both lose time there.",
+                "{A} and {B} come together{LOC}! That's a big moment for both.",
+                "Ooh, a coming together{LOC} between {A} and {B}!",
+            ])
+            self.say(t.format(LOC=LOC, A=A, B=B), prio + 5, 9, key="incident", now=now)
+            self.react("contact", prio + 5, A=c.surname or c.name, B=self.cars[others[0]].surname or B)
+            return
+        if kind == "spin":
+            t = self.pick("spin", [
+                "{A} has spun{LOC}! Round goes the car!",
+                "Oh, and {A} spins{LOC}! Facing the wrong way!",
+                "A spin for {A}{LOC}! That's going to hurt.",
+                "{A} loses it{LOC} and spins around!",
+            ])
+        elif kind == "stopped":
+            t = self.pick("stopped", [
+                "{A} has stopped{LOC}! That could be the end of {A}'s session.",
+                "{A} is parked up{LOC}, not moving at all.",
+                "Trouble for {A}, stationary{LOC}. The marshals will be looking at that.",
+            ])
+            self.yellow_note(now, loc)
+        else:
+            t = self.pick("moment", [
+                "Oh! {A} goes off{LOC}! A big moment there!",
+                "{A} has run wide{LOC} and lost a lot of speed!",
+                "Big moment for {A}{LOC}! Off the track!",
+                "{A} is in trouble{LOC}! Out of shape and losing time.",
+                "Whoa, {A} gets it all wrong{LOC}!",
+            ])
+        if not race and kind != "stopped":
+            t += self.pick("qinc", [" That lap is gone.", " That'll ruin the lap.", ""])
+        self.say(t.format(A=A, LOC=LOC), prio, 8, key="incident", now=now)
+        self.react("stopped" if kind == "stopped" else "off", prio, A=c.surname or c.name)
+
+    def yellow_note(self, now, loc):
+        if now - self.last_yellow > 60:
+            self.last_yellow = now
+            where = (" " + loc) if loc else ""
+            self.say("Yellow flags out{0}.".format(where), 40, 8, key="yellow", now=now)
+
+    def call_rejoin(self, c, now, race):
+        if not race or now - c.last_inc_call > 40:
+            return
+        lost = c.pos - c.inc_pos
+        if lost >= 2:
+            t = self.pick("rejoin_lost", [
+                "{A} is going again, but that's cost {N} places. Down to {P}.",
+                "{A} rejoins in {P}, {N} places lost there.",
+            ])
+            self.say(t.format(A=c.short, N=lost, P=ordinal(c.pos)), 50 + (20 if c.idx == self.focused else 0),
+                     8, key=("rejoin", c.idx), now=now)
+        elif c.idx == self.focused or c.pos <= 5:
+            t = self.pick("rejoin_ok", [
+                "{A} gets going again, still in {P}.",
+                "{A} gathers it up and carries on, holding {P}.",
+            ])
+            self.say(t.format(A=c.short, P=ordinal(c.pos)), 40, 6, key=("rejoin", c.idx), now=now)
+
+    # -- laps / finish ----------------------------------------------------------
+    def check_laps(self, now, order):
+        leader = self.cars[order[0]]
+        if self.leader_lap is None:
+            self.leader_lap = leader.lap
+            return
+        if leader.lap <= self.leader_lap:
+            return
+        self.leader_lap = leader.lap
+        total = self.total_laps
+        second = order[1] if len(order) > 1 else None
+        gap = fmt_gap(self.gap_seconds(order[0], second)) if second is not None else ""
+        A = leader.short
+        if total and leader.lap >= total:
+            self.phase = "finished"
+            leader.finished = True
+            self.finish_count = 1
+            t = self.pick("win", [
+                    "{A} takes the chequered flag! Victory for {A}!",
+                    "And {A} wins it! What a drive!",
+                    "Chequered flag, and {A} is the winner!",
+                    "{A} crosses the line to win the race! Brilliant stuff.",
+            ])
+            self.say(t.format(A=A), 100, 15, now=now)
+            self.react("win", 100, A=leader.surname or leader.name, chance=1.0)
+            return
+        if total and total - leader.lap == 1:
+            t = "Final lap! {A} leads".format(A=A)
+            if second is not None:
+                t += ", {0} clear of {1}.".format(gap, self.nm(second))
+            self.say(t, 85, 15, key="lap", now=now)
+            return
+        every = {1: 0, 2: 5, 3: 2}[self.cfg.detail]
+        if every and leader.lap % every == 0 and len(order) > 2:
+            self.order_rundown(order, "The order after lap {0}:".format(leader.lap), 26, 45, "order", now)
+        interval = {1: 5, 2: 3, 3: 2}[self.cfg.chattiness]
+        if total and leader.lap == total // 2 and total >= 6:
+            self.say("We're at half distance. {0} leads{1}.".format(
+                A, (" by " + gap) if second is not None else ""), 40, 15, key="lap", now=now)
+        elif total and total - leader.lap <= 5:
+            self.say("{0} laps to go. {1} leads.".format(total - leader.lap, A), 35, 12, key="lap", now=now)
+        elif leader.lap % interval == 0 and second is not None:
+            lapword = ("Lap {0} of {1}".format(leader.lap + 1, total) if total
+                       else "Lap {0}".format(leader.lap + 1))
+            self.say("{0}. {1} leads {2} by {3}.".format(lapword, A, self.nm(second), gap),
+                     30, 12, key="lap", now=now)
+
+    def check_finishers(self, now, order):
+        total = self.total_laps
+        for idx in order:
+            c = self.cars[idx]
+            if c.finished or not total or c.lap < total:
+                continue
+            c.finished = True
+            self.finish_count += 1
+            n = self.finish_count
+            if n == 2:
+                self.say("{0} crosses the line in second.".format(c.short), 90, 15, now=now)
+            elif n == 3:
+                self.say("And {0} completes the podium in third.".format(c.short), 88, 15, now=now)
+            elif idx == self.focused:
+                self.say("{0} takes the flag in {1}{2}.".format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
+                         85, 30, now=now)
+            elif self.cfg.detail >= 3:
+                self.say("{0} home in {1}{2}.".format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
+                         60, 40, now=now)
+
+    def places_note(self, c, pos):
+        if c.start_pos is None:
+            return ""
+        d = c.start_pos - pos
+        if d >= 2:
+            return ", up {0} places from the start".format(NUMWORDS.get(d, str(d)))
+        if d == 1:
+            return ", one place better than the start"
+        if d <= -2:
+            return ", down {0} places on the grid".format(NUMWORDS.get(-d, str(-d)))
+        return ""
+
+    # -- fastest laps -----------------------------------------------------------
+    def check_fastest(self, now, race):
+        if not self.best_seeded:
+            self.seed_bests()
+            return
+        best_car = None
+        for c in self.cars.values():
+            if c.best > 0 and (self.overall_best == 0 or c.best < self.overall_best):
+                if best_car is None or c.best < best_car.best:
+                    best_car = c
+        if best_car is None:
+            return
+        first_time = self.overall_best == 0
+        self.overall_best = best_car.best
+        disp, spoken = fmt_laptime(best_car.best)
+        A = best_car.short
+        focus = best_car.idx == self.focused
+        if race:
+            if first_time:
+                return  # first completed lap from a standing start: not interesting
+            t = self.pick("fl", [
+                    "Fastest lap of the race for {A}, a {T}.",
+                    "{A} sets the fastest lap, a {T}.",
+                    "Quickest lap of the race now belongs to {A}, a {T}.",
+                    "Look at the pace from {A}! New fastest lap, a {T}.",
+            ])
+            prio = 45 + (20 if focus else 0)
+        else:
+            t = self.pick("qfl", [
+                "{A} goes to the top of the times with a {T}!",
+                "Provisional pole for {A}, a {T}.",
+                "{A} is fastest now, {T}.",
+            ])
+            prio = 60 + (20 if focus else 0)
+        self.say(t.format(A=A, T=disp), prio, 12, key="fl",
+                 speech=t.format(A=A, T=spoken), now=now)
+
+    # -- battles / closing ------------------------------------------------------
+    def check_battles(self, now, order):
+        if now - self.race_start_t < 30:
+            return
+        if now < self.calm_until:          # grid / formation / red flag
+            self.pair_battle = {}
+            return
+        for i in range(len(order) - 1):
+            a, b = order[i], order[i + 1]
+            ca, cb = self.cars[a], self.cars[b]
+            if ca.in_pit or cb.in_pit or ca.dist - cb.dist > 0.9:
+                self.pair_battle.pop((a, b), None)
+                continue
+            g = self.gap_seconds(a, b)
+            # closing trend sampled every 2s
+            if not cb.gap_hist or now - cb.gap_hist[-1][0] >= 2.0:
+                cb.gap_hist.append((now, g, a))
+                cb.gap_hist = cb.gap_hist[-8:]
+            key = (a, b)
+            if g < 0.6:
+                since = self.pair_battle.setdefault(key, now)
+                if now - since > 6 and now - self.pair_called.get(key, -999) > (45 if self.cfg.detail >= 3 else 75):
+                    self.pair_called[key] = now
+                    t = self.pick("battle", [
+                        "{B} is right on the gearbox of {A}{L} in the fight for {P}.",
+                        "What a battle for {P}! {B} all over the back of {A}{L}.",
+                        "{A} under real pressure now from {B}. The gap, {G}.",
+                        "{B} looking for a way past {A}{L}, they're nose to tail.",
+                        "{A} is going to have to watch the mirrors, {B} is right there.",
+                        "This is a great scrap for {P}, {A} defending from {B}{L}.",
+                    ])
+                    prio = 35 + (30 if self.focused in key else 0) + (15 if i < 3 else 0)
+                    loc = self.where(b)
+                    self.say(t.format(A=ca.short, B=cb.short, P=ordinal(i), G=fmt_gap(g), L=(" " + loc) if loc else ""),
+                             prio, 8, key=("battle", key), now=now)
+                    self.react("battle", prio, A=ca.surname or ca.name, B=cb.surname or cb.name)
+            else:
+                self.pair_battle.pop(key, None)
+                hist = [h for h in cb.gap_hist if h[2] == a]
+                if len(hist) >= 6 and g < 2.5:
+                    drop = hist[0][1] - g
+                    if drop > 0.6 and now - self.pair_called.get(("close", key), -999) > 90:
+                        self.pair_called[("close", key)] = now
+                        t = self.pick("closing", [
+                    "{B} is reeling in {A}, the gap down to {G}.",
+                    "{B} closing fast on {A}, only {G} between them now.",
+                    "Watch {B}, catching {A} hand over fist. It's {G} now.",
+                        ])
+                        prio = 25 + (30 if self.focused in key else 0) + (10 if i < 3 else 0)
+                        self.say(t.format(A=ca.short, B=cb.short, G=fmt_gap(g)), prio, 8,
+                                 key=("close", key), now=now)
+
+    # -- filler -----------------------------------------------------------------
+    def filler(self, now, order):
+        self.say_who = "colour"
+        try:
+            self._filler(now, order)
+        finally:
+            self.say_who = "lead"
+
+    def _filler(self, now, order):
+        gap_needed = {1: 45, 2: 25, 3: 14}[self.cfg.chattiness]
+        if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
+            return
+        self.last_filler = now
+        opts = []
+        if len(order) > 1:
+            opts.append(self.fill_lead)
+            opts.append(self.fill_closest)
+        if self.focused in self.cars:
+            opts.append(self.fill_focus)
+            opts.append(self.fill_focus)
+        if self.top_speed[1] in self.cars and self.top_speed[0] > 100:
+            opts.append(self.fill_speed)
+        if self.total_laps:
+            opts.append(self.fill_laps)
+        if opts:
+            random.choice(opts)(now, order)
+
+    def fill_lead(self, now, order):
+        g = self.gap_seconds(order[0], order[1])
+        if g > 60:
+            return
+        t = self.pick("fl_lead", [
+            "{A} still leads, {G} ahead of {B}.",
+            "At the front it's {A}, with {B} {G} behind.",
+            "The gap at the front between {A} and {B} is {G}.",
+        ])
+        self.say(t.format(A=self.nm(order[0]), B=self.nm(order[1]), G=fmt_gap(g)), 10, 5, now=now)
+
+    def fill_closest(self, now, order):
+        best = None
+        for i in range(len(order) - 1):
+            a, b = order[i], order[i + 1]
+            if self.cars[a].in_pit or self.cars[b].in_pit:
+                continue
+            g = self.gap_seconds(a, b)
+            if best is None or g < best[0]:
+                best = (g, i, a, b)
+        if best and best[0] < 3:
+            g, i, a, b = best
+            self.say("Closest fight on track right now is for {0}: {1} and {2}, separated by {3}.".format(
+                ordinal(i), self.nm(a), self.nm(b), fmt_gap(g)), 10, 5, now=now)
+
+    def fill_focus(self, now, order):
+        f = self.focused
+        if f not in order:
+            return
+        p = order.index(f)
+        F = self.nm(f)
+        if p == 0 and len(order) > 1:
+            g = self.gap_seconds(f, order[1])
+            self.say("{0} out in front, {1} clear of {2}.".format(F, fmt_gap(g), self.nm(order[1])), 12, 5, now=now)
+        elif p > 0:
+            ahead = order[p - 1]
+            g = self.gap_seconds(ahead, f)
+            if g > 60:
+                self.say("{0} currently running in {1}.".format(F, ordinal(p)), 12, 5, now=now)
+            else:
+                t = self.pick("fl_focus", [
+                    "{F} running in {P}, {G} behind {A}.",
+                    "{F} is in {P}, chasing {A}. The gap, {G}.",
+                ])
+                self.say(t.format(F=F, P=ordinal(p), G=fmt_gap(g), A=self.nm(ahead)), 12, 5, now=now)
+
+    def fill_speed(self, now, order):
+        v, idx = self.top_speed
+        self.say("Top speed of the race so far belongs to {0}, {1} kilometres per hour.".format(
+            self.nm(idx), int(v)), 8, 5, now=now)
+
+    def fill_laps(self, now, order):
+        left = self.total_laps - self.cars[order[0]].lap
+        if left > 1:
+            self.say("{0} laps remaining here at {1}.".format(left, self.track_name), 8, 5, now=now)
+
+    # =========================================================================
+    # PRACTICE / QUALIFYING
+    # =========================================================================
+    def say_t(self, template, ms, prio, ttl, key=None, now=None, **kw):
+        """say() a template containing {T} (lap time): display and spoken forms."""
+        disp, spoken = fmt_laptime(ms)
+        kw_d = dict(kw); kw_d["T"] = disp
+        kw_s = dict(kw); kw_s["T"] = spoken
+        self.say(template.format(**kw_d), prio, ttl, key=key,
+                 speech=template.format(**kw_s), now=now)
+
+    def timed_ranking(self):
+        timed = [c for c in self.cars.values() if c.best > 0]
+        timed.sort(key=lambda c: c.best)
+        return timed
+
+    def timed_session_logic(self, now, order):
+        quali = self.session == SESSION_QUALIFY
+        self.top_word = "pole" if quali else "the top time"
+        if not self.intro_done:
+            self.intro_done = True
+            self.race_start_t = now
+            self.session_len = self.time_left
+            kind = "qualifying" if quali else "practice"
+            mins = int(round(self.time_left / 60.0)) if self.time_left > 0 else 0
+            length = " {0} minutes on the clock, and".format(mins) if mins > 0 else ""
+            t = self.pick("qintro", [
+                "Welcome to {K} here at {TR}.{L} {N} cars ready to go.",
+                "Hello and welcome to {TR}, it's {K}.{L} {N} drivers fighting for {TOP}.",
+            ])
+            self.say(t.format(K=kind, TR=self.track_name, L=length, N=len(order),
+                              TOP=self.top_word), 60, 20, now=now)
+            for c in self.cars.values():
+                c.seen_lap = c.lap
+                c.seen_best = c.best
+            ranking = self.timed_ranking()
+            self.pole_idx = ranking[0].idx if ranking else None
+            return
+        self.check_time_left(now)
+        self.check_pit_traffic(now)
+        self.check_incidents(now, False)
+        self.check_timed_laps(now)
+        self.timed_filler(now)
+        self.check_timesheet(now)
+
+    def check_time_left(self, now):
+        tl = self.time_left
+        if tl < 0 or self.session_len <= 0:
+            return
+        marks = [(600, "Ten minutes to go in this session."),
+                 (300, "Five minutes remaining, time to get a lap in!"),
+                 (120, "Two minutes left! Anyone not on track now is running out of time."),
+                 (60, "Final minute of the session."),
+                 (0, "The chequered flag is out! Anyone already on a lap can still improve.")]
+        for mark, text in marks:
+            if tl <= mark and mark not in self.time_calls and self.session_len > mark + 30:
+                self.time_calls.add(mark)
+                if tl > mark - 20:                       # don't announce stale marks
+                    self.say(text, 55 if mark <= 120 else 35, 10, key="time", now=now)
+
+    def check_pit_traffic(self, now):
+        for c in self.cars.values():
+            if c.pit_changed != now or now - self.race_start_t < 3:
+                continue
+            focus = c.idx == self.focused
+            if c.in_pit:
+                if focus:
+                    self.say(self.pick("qin", [
+                        "{F} heads back to the pits.",
+                        "{F} is coming in.",
+                    ]).format(F=c.short), 35, 8, key=("pit", c.idx), now=now)
+                continue
+            # left the pit lane
+            c.out_at = now
+            if focus:
+                self.say(self.pick("qout_f", [
+                    "And {F} is out on track now.",
+                    "Here comes {F}, out of the pit lane.",
+                    "{F} heads out to join the action.",
+                ]).format(F=c.short), 45, 10, key=("pit", c.idx), now=now)
+            elif self.out_calls == 0:
+                self.out_calls += 1
+                self.last_out_call = now
+                self.say(self.pick("qout_first", [
+                    "And the cars are starting to filter out onto the circuit.",
+                    "The pit lane is open, and the cars are making their way out.",
+                ]), 40, 10, key="outs", now=now)
+            elif now - self.last_out_call > 60:
+                ranking = self.timed_ranking()
+                pos = [x.idx for x in ranking].index(c.idx) if c.best > 0 else -1
+                if 0 <= pos < 3:
+                    self.last_out_call = now
+                    self.say("{0}, currently {1}, is heading back out for another go.".format(
+                        c.short, ordinal(pos)), 25, 10, key=("pit", c.idx), now=now)
+
+    def check_timed_laps(self, now):
+        for c in self.cars.values():
+            if c.lap > c.seen_lap and c.lap_seen_at is None:
+                c.lap_seen_at = now                      # wait a moment for lap times to update
+            if c.lap_seen_at is None or now - c.lap_seen_at < 0.6:
+                continue
+            c.lap_seen_at = None
+            c.seen_lap = c.lap
+            improved = c.best > 0 and (c.seen_best == 0 or c.best < c.seen_best)
+            had_time = c.seen_best > 0
+            old_best = c.seen_best
+            c.seen_best = c.best
+            c.laps_done_session += 1
+            if improved:
+                self.on_improvement(c, had_time, now, old_best)
+            elif c.idx == self.focused and c.last > 0 and old_best > 0 and not c.in_pit:
+                down = (c.last - old_best) / 1000.0
+                if 0 < down < 2.5:
+                    t = self.pick("noimp", [
+                        "No improvement for {F} that time, a {T}, {G} down.",
+                        "{F} can't find any more time on that one. A {T}, {G} off the best.",
+                        "Not quite there for {F}, {G} slower than before.",
+                    ])
+                    self.say_t(t, c.last, 45, 8, key=("lap", c.idx), now=now,
+                               F=c.short, G=fmt_gap(down, fine=True))
+            # push lap after an out-lap for the focused car
+            if c.idx == self.focused and not c.in_pit and c.out_at and now - c.out_at < 400 \
+                    and c.laps_done_session >= 1 and not c.push_called:
+                c.push_called = True
+                self.say(self.pick("push", [
+                    "{F} is on a push lap now. Let's see what's there.",
+                    "Here we go, {F} starting a flying lap.",
+                ]).format(F=c.short), 30, 6, key=("push", c.idx), now=now)
+            if c.in_pit:
+                c.push_called = False
+
+    def on_improvement(self, c, had_time, now, old_best=0):
+        ranking = self.timed_ranking()
+        idxs = [x.idx for x in ranking]
+        pos = idxs.index(c.idx)
+        focus = c.idx == self.focused
+        A = c.short
+        if pos == 0:
+            prev_pole = self.pole_idx
+            self.pole_idx = c.idx
+            if len(ranking) == 1:
+                t = self.pick("bench", [
+                    "{A} sets the first benchmark, a {T}.",
+                    "First time on the board goes to {A}, a {T}.",
+                ])
+                self.say_t(t, c.best, 55, 10, key="pole", now=now, A=A)
+            elif prev_pole == c.idx:
+                g = fmt_gap((ranking[1].best - c.best) / 1000.0, fine=True)
+                t = self.pick("pole_self", [
+                    "{A} goes even quicker! A {T}, and {G} clear now.",
+                    "{A} improves at the top, a {T}.",
+                ])
+                self.say_t(t, c.best, 60 + (20 if focus else 0), 10, key="pole", now=now, A=A, G=g)
+            else:
+                second = ranking[1]
+                g = fmt_gap((second.best - c.best) / 1000.0, fine=True)
+                t = self.pick("pole_new", [
+                    "Oh, {A} goes fastest! A {T}, {G} quicker than {B}.",
+                    "And that's a new {TOP}! {A}, a {T}, beating {B} by {G}.",
+                    "Brilliant lap from {A}, straight to the top. {G} faster than {B}.",
+                ])
+                self.say_t(t, c.best, 75 + (15 if focus else 0), 12, key="pole", now=now,
+                           A=A, B=second.short, G=g, TOP=self.top_word)
+                self.react("pole", 75, A=c.surname or c.name, B=second.surname or second.name)
+            return
+        old_pos = len([x for x in ranking if x.idx != c.idx and old_best > 0 and x.best < old_best])
+        g = fmt_gap((c.best - ranking[0].best) / 1000.0, fine=True)
+        if focus and had_time and old_pos == pos:
+            t = self.pick("imp_same", [
+                "Better from {A}, a {T}, but it's still {P}.",
+                "{A} improves to a {T}, though that's not enough to move up from {P}.",
+            ])
+            self.say_t(t, c.best, 55, 10, key=("lap", c.idx), now=now, A=A, P=ordinal(pos))
+            return
+        if focus:
+            t = self.pick("imp_f", [
+                "{A} improves! That's good enough for {P}, {G} off {TOP}.",
+                "Better from {A}, a {T}, up to {P}.",
+                "{A} finds some time! A {T}, and that's {P}, {G} behind {B}.",
+            ]) if had_time else self.pick("first_f", [
+                "{A} is on the board with a {T}, {P} for now.",
+                "First timed lap for {A}, a {T}. That's {P}, {G} off the top.",
+            ])
+            self.say_t(t, c.best, 70, 10, key=("lap", c.idx), now=now, A=A, P=ordinal(pos), G=g,
+                       B=ranking[0].short, TOP=self.top_word)
+        elif pos <= 4:
+            t = self.pick("imp_top", [
+                "{A} goes {P}, {G} off the pace.",
+                "Into {P} goes {A}, a {T}.",
+                "{A} slots into {P}, {G} down on {B}.",
+            ])
+            self.say_t(t, c.best, 40 if pos > 2 else 50, 8, key=("lap", c.idx), now=now,
+                       A=A, P=ordinal(pos), G=g, B=ranking[0].short)
+        elif self.cfg.detail >= 3:
+            t = self.pick("imp_rest", [
+                "{A} improves, up to {P}.",
+                "Better from {A}, that's {P} now, {G} off the top.",
+                "{A} finds time and moves into {P}.",
+            ]) if had_time else self.pick("first_rest", [
+                "{A} sets a first time, {P} for now.",
+                "{A} on the board in {P}, {G} off the pace.",
+            ])
+            self.say_t(t, c.best, 28, 12, key=("lap", c.idx), now=now,
+                       A=A, P=ordinal(pos), G=g)
+
+    def check_timesheet(self, now):
+        ranking = self.timed_ranking()
+        if len(ranking) < 3:
+            return
+        idxs = [c.idx for c in ranking]
+        word = "Provisional pole:" if self.session == SESSION_QUALIFY else "On the timesheet,"
+        # final classification once the flag is out and things settle
+        if self.time_left == 0 and self.session_len > 0:
+            if self.final_done:
+                return
+            if self.flag_at is None:
+                self.flag_at = now
+            elif now - self.flag_at > 75:
+                self.final_done = True
+                opener = ("That's the end of qualifying! Pole position goes to" if self.session == SESSION_QUALIFY
+                          else "That's the end of the session. Fastest of all,")
+                self.say("{0} {1}, with a {2}.".format(opener, ranking[0].short, fmt_laptime(ranking[0].best)[0]),
+                         90, 60, key="final", speech="{0} {1}, with a {2}.".format(
+                             opener, ranking[0].short, fmt_laptime(ranking[0].best)[1]), now=now)
+                self.order_rundown(idxs, "The final order:", 70, 90, "final_order", now)
+            return
+        if self.cfg.detail >= 3 and now - self.last_rundown > 150 and now - self.race_start_t > 120:
+            self.last_rundown = now
+            self.order_rundown(idxs, word, 18, 45, "sheet", now)
+
+    def timed_filler(self, now):
+        self.say_who = "colour"
+        try:
+            self._timed_filler(now)
+        finally:
+            self.say_who = "lead"
+
+    def _timed_filler(self, now):
+        gap_needed = {1: 50, 2: 28, 3: 16}[self.cfg.chattiness]
+        if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
+            return
+        self.last_filler = now
+        ranking = self.timed_ranking()
+        opts = []
+        if len(ranking) >= 3:
+            opts.append("top3")
+            opts.append("spread")
+        if self.focused in self.cars:
+            opts += ["focus", "focus"]
+        if self.time_left > 90 and all(abs(self.time_left - m) > 45 for m in (600, 300, 120, 60)):
+            opts.append("time")
+        notime = len([c for c in self.cars.values() if c.best <= 0])
+        if notime >= 2 and ranking:
+            opts.append("notime")
+        if not opts:
+            return
+        if len(set(opts)) > 1 and self.last_filler_opt in opts:
+            opts = [x for x in opts if x != self.last_filler_opt]
+        o = random.choice(opts)
+        self.last_filler_opt = o
+        if o == "top3":
+            a, b, c = ranking[0], ranking[1], ranking[2]
+            t = self.pick("f_top3", [
+                "As it stands, {A} holds {TOP} with a {T}, ahead of {B} and {C}.",
+                "{A} still on top, a {T}. {B} second, {C} third.",
+            ])
+            self.say_t(t, a.best, 12, 6, now=now, A=a.short, B=b.short, C=c.short, TOP=self.top_word)
+        elif o == "spread":
+            g = (ranking[2].best - ranking[0].best) / 1000.0
+            self.say("Just {0} covering the top three, it's very tight.".format(fmt_gap(g, fine=True))
+                     if g < 0.5 else "{0} between first and third, {1} has a decent margin.".format(
+                         fmt_gap(g), ranking[0].short), 10, 6, now=now)
+        elif o == "focus":
+            f = self.cars[self.focused]
+            idxs = [x.idx for x in ranking]
+            if f.best <= 0:
+                self.say("{0} still to set a time.".format(f.short), 12, 6, now=now)
+            elif idxs and idxs[0] == f.idx:
+                self.say("{0} sitting on {1} at the moment.".format(f.short, self.top_word), 12, 6, now=now)
+            else:
+                p = idxs.index(f.idx)
+                g = fmt_gap((f.best - ranking[0].best) / 1000.0, fine=True)
+                self.say(self.pick("f_focus", [
+                    "{F} is {P} for now, {G} off {TOP}.",
+                    "{F} currently {P}. {G} the gap to {A}.",
+                ]).format(F=f.short, P=ordinal(p), G=g, TOP=self.top_word, A=ranking[0].short),
+                    12, 6, now=now)
+        elif o == "time":
+            m = int(self.time_left // 60)
+            self.say("{0} minutes left on the clock.".format(m) if m > 1 else "About a minute to go.",
+                     8, 6, now=now)
+        elif o == "notime":
+            self.say("{0} drivers still without a lap time.".format(notime), 8, 6, now=now)
+
+
+# ---------------------------------------------------------------------------
+# AC app glue
+# ---------------------------------------------------------------------------
+appWindow = None
+labels = []
+btn_voice = None
+btn_chat = None
+cfg = None
+voice = None
+brain = None
+
+
+def refresh_labels():
+    if not labels or brain is None:
+        return
+    lines = [h[1] for h in brain.history[-len(labels):]]
+    lines = [""] * (len(labels) - len(lines)) + lines
+    for i, l in enumerate(labels):
+        ac.setText(l, lines[i])
+        a = 0.45 + 0.55 * (i + 1) / len(labels)
+        ac.setFontColor(l, 1, 1, 1, a)
+
+
+def on_toggle_voice(*args):
+    if voice.proc:
+        voice.stop()
+        ac.setText(btn_voice, "Voice: OFF")
+    else:
+        voice.start()
+        ac.setText(btn_voice, "Voice: ON" if voice.proc else "Voice: ERR")
+
+
+def on_chat(*args):
+    cfg.chattiness = cfg.chattiness % 3 + 1
+    ac.setText(btn_chat, "Chatty: {0}".format(cfg.chattiness))
+
+
+def acMain(ac_version):
+    global appWindow, labels, btn_voice, btn_chat, cfg, voice, brain
+    cfg = Config()
+    voice = Voice(cfg)
+    brain = Commentator(cfg, voice, on_line=lambda t: refresh_labels())
+
+    appWindow = ac.newApp(APP_NAME)
+    n = cfg.max_window_lines
+    ac.setSize(appWindow, 520, 60 + n * 22)
+    ac.drawBorder(appWindow, 0)
+    ac.setBackgroundOpacity(appWindow, 0.55)
+    labels = []
+    for i in range(n):
+        l = ac.addLabel(appWindow, "")
+        ac.setPosition(l, 10, 30 + i * 22)
+        ac.setFontSize(l, 15)
+        labels.append(l)
+    btn_voice = ac.addButton(appWindow, "Voice: ON" if voice.proc else "Voice: OFF")
+    ac.setPosition(btn_voice, 330, 4)
+    ac.setSize(btn_voice, 90, 20)
+    ac.addOnClickedListener(btn_voice, on_toggle_voice)
+    btn_chat = ac.addButton(appWindow, "Chatty: {0}".format(cfg.chattiness))
+    ac.setPosition(btn_chat, 425, 4)
+    ac.setSize(btn_chat, 85, 20)
+    ac.addOnClickedListener(btn_chat, on_chat)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("\n=== New session {0} ===\n".format(time.strftime("%Y-%m-%d %H:%M")))
+    except Exception:
+        pass
+    return APP_NAME
+
+
+_last_err = [0.0]
+
+
+def acUpdate(deltaT):
+    if not brain:
+        return
+    try:
+        brain.update(deltaT)
+    except Exception as e:
+        # never let a commentary problem reach the game; log at most every 10 s
+        if time.time() - _last_err[0] > 10:
+            _last_err[0] = time.time()
+            log("update error: " + repr(e))
+
+
+def acShutdown():
+    if voice:
+        voice.stop()
+    if brain:
+        brain.session_info.close()

@@ -1,0 +1,20 @@
+# runtime output
+commentary_log.txt
+voice_log.txt
+ai_log.txt
+speaker_state.txt
+__pycache__/
+*.pyc
+*.bak
+
+# audio samples made while tuning (the voice reference in chatterbox/voices is kept)
+*.wav
+!chatterbox/voices/*.wav
+samples/
+
+# large downloads: installed separately (see README)
+kokoro/python/
+kokoro/model/
+chatterbox/python/
+chatterbox/hf/
+piper/
