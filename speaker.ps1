@@ -27,6 +27,7 @@ param(
     [double]$KokoroSpeed = 1.1,
     [int]$KokoroThreads = 4,
     [string]$ChatterboxDir = "",
+    [double]$Pace = 1.0,                  # extra speaking speed (Chatterbox and Kokoro)
     [string]$ChatterboxModel = "turbo",   # turbo (fast) or standard (emotion dial, too slow in-game)
     [double]$KeepUpMargin = 0.5          # seconds of slack before Chatterbox counts as too slow
 )
@@ -118,7 +119,7 @@ function Start-Tts {
         $script_ = Join-Path $ChatterboxDir "chatterbox_engine.py"
         if (-not ((Test-Path $py) -and (Test-Path $script_))) { Write-Log "Chatterbox not found in $ChatterboxDir"; return $false }
         $psi.FileName = $py
-        $psi.Arguments = "-I `"$script_`" --model $ChatterboxModel --voices `"" + (Join-Path $ChatterboxDir "voices") + "`""
+        $psi.Arguments = "-I `"$script_`" --model $ChatterboxModel --pace " + [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $Pace) + " --voices `"" + (Join-Path $ChatterboxDir "voices") + "`""
         $psi.WorkingDirectory = $ChatterboxDir
     } elseif ($Engine -eq "piper") {
         if (-not ($PiperExe -and (Test-Path $PiperExe) -and $PiperModel -and (Test-Path $PiperModel))) { Write-Log "Piper not found"; return $false }
@@ -195,7 +196,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
         $req["who"] = $who
         if ($Engine -eq "kokoro") {
             # pace by excitement; the pitch lift at playback also speeds it up, so allow for that
-            $req["speed"] = $KokoroSpeed * $MoodSpeed[$mood] / $MoodPitch[$mood]
+            $req["speed"] = $KokoroSpeed * $Pace * $MoodSpeed[$mood] / $MoodPitch[$mood]
             $req["voice"] = if ($who -eq "colour") { $KokoroVoice2 } else { $KokoroVoice }
         }
         try {
@@ -261,7 +262,7 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
     $script:playStream = New-Object System.IO.MemoryStream(, $bytes)
     $script:player = New-Object System.Media.SoundPlayer($script:playStream)
     $script:player.Play()                       # asynchronous
-    $script:playEnd = [DateTime]::UtcNow.AddSeconds($secs + 0.25)
+    $script:playEnd = [DateTime]::UtcNow.AddSeconds($secs + 0.08)
 }
 
 if ($Engine -ne "windows") {

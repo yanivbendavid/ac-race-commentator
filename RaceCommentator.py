@@ -180,6 +180,7 @@ class Config(object):
         self.kokoro_threads = 4
         self.colour_voice = "bf_emma"
         self.chatterbox_model = "turbo"
+        self.pace = 1.0
         self.two_voices = True
         self.speed = 1.1
         self.detail = 3
@@ -202,6 +203,7 @@ class Config(object):
             self.kokoro_voice = cp.get("voice", "kokoro_voice", fallback=self.kokoro_voice).strip() or self.kokoro_voice
             self.kokoro_threads = max(1, min(8, cp.getint("voice", "kokoro_threads", fallback=self.kokoro_threads)))
             self.colour_voice = cp.get("voice", "colour_voice", fallback=self.colour_voice).strip() or self.colour_voice
+            self.pace = max(0.7, min(1.4, cp.getfloat("voice", "pace", fallback=self.pace)))
             self.chatterbox_model = cp.get("voice", "chatterbox_model", fallback=self.chatterbox_model).strip().lower() or "turbo"
             self.two_voices = cp.getboolean("commentary", "colour_commentator", fallback=self.two_voices)
             self.piper_voice = cp.get("voice", "piper_voice", fallback=self.piper_voice).strip() or self.piper_voice
@@ -300,6 +302,7 @@ class Voice(object):
                  "-KokoroSpeed", "{0:.2f}".format(max(0.5, min(2.0, self.cfg.speed))),
                  "-KokoroThreads", str(self.cfg.kokoro_threads),
                  "-ChatterboxDir", os.path.join(APP_DIR, "chatterbox"),
+                 "-Pace", "{0:.2f}".format(self.pace),
                  "-ChatterboxModel", "standard" if self.cfg.chatterbox_model == "standard" else "turbo"]
         if self.cfg.ai_enabled:
             args += ["-Ai", "-Model", self.cfg.ai_model, "-Effort", self.cfg.ai_effort,

@@ -20,6 +20,7 @@ races and qualifying out loud, live, from the game's telemetry:
 | `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
 | `chatterbox_engine.py` | Chatterbox (Turbo) neural voice, runs on the GPU. Goes in `chatterbox/`. |
+| `pace.py` | Speeds speech up to race-commentator pace without changing pitch, and trims dead air. Goes in `chatterbox/`. |
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
@@ -51,6 +52,7 @@ and notes it in `voice_log.txt`.
 
 - `engine` = `chatterbox` | `kokoro` | `piper` | `windows`
 - `chatterbox_model` = `turbo` (keeps up in-game) | `standard` (emotion dial, too slow in-game)
+- `pace` = speaking speed on top of the built-in commentator pace (1.0 default, 0.9 calmer, 1.1 faster)
 - `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3
 - `colour_commentator` = 0 or 1 (second voice reacting; best left 0 with Chatterbox)
 - `[ai] enabled` = 1 for Claude-written lines (uses the `ANTHROPIC_API_KEY` environment variable)

@@ -21,6 +21,9 @@ import wave
 MOODS = [(0.35, 0.5), (0.5, 0.5), (0.8, 0.4), (1.1, 0.3)]
 # Turbo has no exaggeration control; for the biggest moments it gets a cue tag.
 TURBO_HUGE = ["[surprised] ", "[dramatic] ", "[surprised] "]
+# Speaking tempo per mood (pitch unchanged), on top of trimming dead air.
+# Race commentators talk fast, faster still when something happens.
+TEMPO = [1.08, 1.18, 1.24, 1.30]
 
 
 def lower_priority():
@@ -49,7 +52,10 @@ def main():
     ap.add_argument("--voices", required=True, help="folder with lead.wav and colour.wav")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--model", default="turbo", choices=["turbo", "standard"])
+    ap.add_argument("--pace", type=float, default=1.0, help="extra speed factor on top of TEMPO")
     args = ap.parse_args()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # for pace.py (-I skips it)
+    import pace
 
     lower_priority()
     # The libraries print to stdout; keep stdout for our protocol only.
@@ -98,7 +104,10 @@ def main():
             else:
                 ex, cfg = MOODS[mood]
                 wav = model.generate(text, exaggeration=ex, cfg_weight=cfg)
-        return wav.squeeze(0).cpu().numpy(), model.sr
+        audio = wav.squeeze(0).cpu().numpy()
+        audio = pace.tighten(audio, model.sr)
+        speed = max(0.7, min(1.6, TEMPO[mood] * args.pace))
+        return pace.wsola(audio, speed, model.sr), model.sr
 
     speak("Ready.", "lead", 1)                     # warm-up
     proto.write("READY\n")
