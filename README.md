@@ -21,7 +21,7 @@ races and qualifying out loud, live, from the game's telemetry:
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
 | `chatterbox_engine.py` | Chatterbox (Turbo) neural voice, runs on the GPU. Goes in `chatterbox/`. |
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
-| `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (female). Delete it to use Chatterbox's built-in voice. |
+| `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
 
 The game never waits on the voice: all communication with the helper happens on a background thread.
