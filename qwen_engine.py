@@ -25,6 +25,39 @@ STYLE = [
     "Excited, quick and energetic live race commentary.",
     "Huge excitement, loud and fast, a dramatic moment on live TV!",
 ]
+# Delivery per kind of event (sent by the app as "tone"); the biggest moments
+# (excitement 3) get the bigger version.
+TONE = {
+    "welcome": ["Warm and upbeat, welcoming viewers to the race, building anticipation.",
+                "Warm, upbeat and full of anticipation, welcoming viewers to a big race!"],
+    "final": ["Rising tension, the race is nearly over.",
+              "Electric excitement and tension, this is the final lap!"],
+    "start": ["Building anticipation, eager and energetic, the race is about to explode into life.",
+              "Explosive excitement, loud and thrilling, the race has just started!"],
+    "overtake": ["Animated and quick, describing an overtake as it happens.",
+                 "Thrilled, fast and rising, voice lifting as a car makes a brilliant pass!"],
+    "battle": ["Tense and gripping, building suspense, speaking quickly.",
+               "Breathless and urgent, on the edge of the seat, a fierce fight for position!"],
+    "drama": ["Concerned and urgent, alarmed by trouble on track.",
+              "Shocked and loud, gasping in disbelief at a crash or spin, voice full of alarm!"],
+    "lead": ["Excited and admiring, something special is happening at the front.",
+             "Elated and loud, a huge moment for the lead of the race!"],
+    "win": ["Warm, proud and celebratory, praising a great result.",
+            "Jubilant and triumphant, shouting with joy as the chequered flag falls!"],
+    "react": ["Spontaneous, warm and amused, a natural off-the-cuff reaction.",
+              "Spontaneous and astonished, an off-the-cuff gasp of excitement!"],
+    "info": ["Brisk, clear and engaged, sharing race information.",
+             "Brisk, clear and engaged, sharing race information."],
+    "calm": ["Calm, relaxed and conversational, chatting during a quiet moment.",
+             "Calm, relaxed and conversational, chatting during a quiet moment."],
+}
+
+
+def style_for(tone, mood):
+    pair = TONE.get(tone)
+    if pair:
+        return pair[1] if mood >= 3 else pair[0]
+    return STYLE[max(0, min(3, mood))]
 
 
 def lower_priority():
@@ -83,11 +116,11 @@ def main():
     with open(os.path.join(args.voices, "commentator.txt"), encoding="utf-8") as f:
         ref_text = f.read().strip()
 
-    def speak(text, mood):
+    def speak(text, mood, tone=""):
         mood = max(0, min(3, mood))
         wavs, sr = model.generate_voice_clone(
             text=text, language="English", ref_audio=ref_audio, ref_text=ref_text,
-            instruct=STYLE[mood], xvec_only=(args.clone == "xvec"))
+            instruct=style_for(tone, mood), xvec_only=(args.clone == "xvec"))
         audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
         audio = pace.tighten(audio, sr)
         if abs(args.pace - 1.0) > 0.01:
@@ -109,7 +142,7 @@ def main():
             text = (req.get("text") or "").strip()
             out = req.get("output_file") or ""
             if text and out:
-                audio, sr = speak(text, int(req.get("mood", 1)))
+                audio, sr = speak(text, int(req.get("mood", 1)), req.get("tone") or "")
                 write_wav(out, audio, sr)
         except Exception as e:
             sys.stderr.write("qwen error: %r\n" % (e,))

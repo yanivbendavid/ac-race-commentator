@@ -195,13 +195,14 @@ function Test-KeepingUp([string]$wav, [double]$genSecs) {
 }
 
 # Generates a WAV for $text and returns its path, or $null.
-function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$mood = 1) {
+function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$mood = 1, [string]$tone = "") {
     $script:wavIndex = ($script:wavIndex + 1) % 6
     $wav = Join-Path $wavDir ("line{0}.wav" -f $script:wavIndex)
     if ($script:tts -and -not $script:tts.HasExited) {
         $req = @{ text = $text; output_file = $wav }
         $req["mood"] = $mood
         $req["who"] = $who
+        if ($tone) { $req["tone"] = $tone }
         if ($Engine -eq "kokoro") {
             # pace by excitement; the pitch lift at playback also speeds it up, so allow for that
             $req["speed"] = $KokoroSpeed * $Pace * $MoodSpeed[$mood] / $MoodPitch[$mood]
@@ -219,6 +220,8 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             } else {
                 $out = $task.Result
                 if ($out -and $out -ne "ERROR" -and (Test-Path $wav)) {
+                    $audioSecs = ((Get-Item $wav).Length - 44) / 48000.0
+                    Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech ({2}, mood {3})" -f $sw.Elapsed.TotalSeconds, $audioSecs, $(if ($tone) { $tone } else { "-" }), $mood)
                     if ($Engine -eq "chatterbox" -or $Engine -eq "qwen") { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
                     return $wav
                 }
@@ -383,17 +386,18 @@ if ($StateFile) { [IO.File]::WriteAllText($StateFile, "0") }
 
 while ($true) {
     $line = $reader.ReadLine()
-    if ($null -eq $line) { break }          # app closed the pipe
+    if ($null -eq $line) { Write-Log "lost the connection to the game (it closed or crashed) - stopping"; break }
     $line = $line.Trim([char]0xFEFF, [char]0x20, [char]0x09)
     $spoken = ""
     if ($line) {
-        $eventText = $line; $ctx = ""; $prio = 20; $who = "lead"; $mood = 1
+        $eventText = $line; $ctx = ""; $prio = 20; $who = "lead"; $mood = 1; $tone = ""
         if ($line.StartsWith("{")) {
             try {
                 $msg = $line | ConvertFrom-Json
                 $eventText = [string]$msg.text; $ctx = [string]$msg.ctx
                 if ($msg.prio) { $prio = [int]$msg.prio }
                 if ($msg.who) { $who = [string]$msg.who }
+                if ($msg.tone) { $tone = [string]$msg.tone }
                 if ($null -ne $msg.mood) { $mood = [Math]::Max(0, [Math]::Min(3, [int]$msg.mood)) }
             } catch { }
         }
@@ -403,7 +407,7 @@ while ($true) {
             if ($aiText) { $spoken = $aiText }
         }
         $recent.Add($spoken); while ($recent.Count -gt 6) { $recent.RemoveAt(0) }
-        $wav = New-SpeechWav $spoken $prio $who $mood   # also overlaps the previous line's playback
+        $wav = New-SpeechWav $spoken $prio $who $mood $tone   # also overlaps the previous line's playback
         if ($wav) { try { Start-Playback $wav $mood $who } catch { Write-Log ("playback failed: " + $_.Exception.Message) } }
     }
     $count++

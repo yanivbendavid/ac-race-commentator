@@ -84,6 +84,42 @@ def join_names(names):
     return ", ".join(names[:-1]) + " and " + names[-1]
 
 
+# Tone of voice per kind of event, worked out from what is being said. The voice
+# engine turns it into a delivery (Qwen: a spoken-style instruction). First match wins.
+PLACES = r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+(st|nd|rd|th)|the lead)"
+TONE_RULES = [
+    ("welcome", r"\b(welcome|hello and welcome)\b"),
+    ("start", r"\b(lights out|away we go|green flag|we're racing|race is on)\b"),
+    ("win", r"\b(chequered flag|victory|wins it|wins the|winner|takes the win|completes the podium|"
+            r"on the podium|crosses the line|what a drive|what a performance|look easy|deserved)\b"),
+    ("final", r"\b(final lap|last lap)\b"),
+    ("drama", r"\b(contact|come together|coming together|crash|spins?|spun|carnage|chaos|"
+              r"into the wall|barriers?|off the track|goes off|runs? wide|ran wide|big moment|"
+              r"wrong way|stopped|stranded|lost it|incident|yellow|in trouble|out of shape|"
+              r"half spin|grass|gravel|damage)\b"),
+    ("lead", r"\b(takes the lead|into the lead|new leader|leads the race|pole position|"
+             r"provisional pole|on pole|new fastest|fastest lap|purple|straight to the top)\b"),
+    ("battle", r"\b(looking for a way|trying to find a way|nose to tail)\b"),
+    ("overtake", r"\b(past|passes|pass|overtakes?|goes by|goes through|gets by|makes the move|"
+                 r"move stick|moves? up|up into|down the inside|around the outside|up the inside|"
+                 r"change of places|thank you very much|can't hold on|grabs " + PLACES +
+                 r"|takes " + PLACES + r"|into " + PLACES + r")\b"),
+    ("battle", r"\b(pressure|gearbox|scrap|defending|closing|mirrors|probing|side by side|"
+               r"wheel to wheel|nose to tail|battle|fight|attack|dive|lunge|reeling in)\b"),
+]
+
+
+def event_tone(text, key, mood, who):
+    """calm | info | welcome | start | win | final | drama | lead | overtake | battle | react"""
+    if who == "colour" or key == "react":
+        return "react"
+    low = text.lower()
+    for tone, pat in TONE_RULES:
+        if re.search(pat, low):
+            return tone
+    return "calm" if mood <= 0 else "info"
+
+
 def fix_caps(text):
     """Capitalise the first letter of every sentence."""
     return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text)
@@ -167,7 +203,7 @@ class Config(object):
         self.voice_name = ""
         self.rate = 1
         self.volume = 100
-        self.chattiness = 2
+        self.chattiness = 3
         self.max_window_lines = 6
         self.ai_enabled = False
         self.ai_model = "claude-opus-5-5"
@@ -192,7 +228,7 @@ class Config(object):
             self.voice_name = cp.get("voice", "voice_name", fallback="").strip()
             self.rate = cp.getint("voice", "rate", fallback=1)
             self.volume = cp.getint("voice", "volume", fallback=100)
-            self.chattiness = max(1, min(3, cp.getint("commentary", "chattiness", fallback=2)))
+            self.chattiness = max(1, min(3, cp.getint("commentary", "chattiness", fallback=3)))
             self.detail = max(1, min(3, cp.getint("commentary", "detail", fallback=self.detail)))
             self.ai_enabled = cp.getboolean("ai", "enabled", fallback=False)
             self.ai_model = cp.get("ai", "model", fallback=self.ai_model).strip() or self.ai_model
@@ -432,7 +468,7 @@ class Voice(object):
             return False
         return True
 
-    def speak(self, text, now, ctx="", prio=20, who="lead", mood=1):
+    def speak(self, text, now, ctx="", prio=20, who="lead", mood=1, tone=""):
         """Queues a line for the background thread. Returns its sequence number (0 if no voice)."""
         dur = self.estimate(text)
         self.est_end = now + dur
@@ -443,7 +479,7 @@ class Voice(object):
         if not running:
             return 0
         msg = json.dumps({"text": text.replace("\n", " "), "ctx": ctx, "prio": prio,
-                          "who": who, "mood": mood})
+                          "who": who, "mood": mood, "tone": tone})
         with self.lock:
             self.outbox.append((msg + "\n").encode("utf-8"))
             self.sent += 1
@@ -600,8 +636,15 @@ class Commentator(object):
         if mood >= 3 and who == "lead" and random.random() < 0.45 and not re.match(
                 r"(Oh|Wow|Look|What|Yes|Ooh|Whoa|And|There's|Big|Contact|Carnage|Chequered|Green|Great|Lights)\b", text):
             lead_in = random.choice(["Oh! ", "Wow! ", "Ohh, ", "Oh, my! "])
-            text = lead_in + text[:1].lower() + text[1:] if text[:2] != "I " else lead_in + text
-            speech = (lead_in + speech[:1].lower() + speech[1:]) if speech else speech
+
+            def joined(s):
+                # lower-case an ordinary first word ("The gap" -> "Ohh, the gap"), never a name
+                if lead_in.endswith(", ") and re.match(
+                        r"(The|That|That's|This|It|It's|He|He's|She|They|There|A|An|Final|Into|Down|Up|Now)\b", s):
+                    return lead_in + s[:1].lower() + s[1:]
+                return lead_in + s
+            text = joined(text)
+            speech = joined(speech) if speech else speech
         text = fix_caps(text)
         speech = fix_caps(speech) if speech else speech
         if prio <= 12 and text in [h[1] for h in self.history[-10:]]:
@@ -624,7 +667,8 @@ class Commentator(object):
                 ctx = self.race_context()
             except Exception as e:
                 log("context error: " + repr(e))
-        seq = self.voice.speak(line.speech, now, ctx, line.prio, line.who, line.mood)
+        tone = event_tone(line.text, line.key, line.mood, line.who)
+        seq = self.voice.speak(line.speech, now, ctx, line.prio, line.who, line.mood, tone)
         self.last_line = line
         self.last_spoken = now
         self.history.append([seq, line.text])
@@ -1562,7 +1606,7 @@ class Commentator(object):
             self.say_who = "lead"
 
     def _filler(self, now, order):
-        gap_needed = {1: 45, 2: 25, 3: 14}[self.cfg.chattiness]
+        gap_needed = {1: 40, 2: 20, 3: 10}[self.cfg.chattiness]
         if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
             return
         self.last_filler = now
@@ -1874,7 +1918,7 @@ class Commentator(object):
             self.say_who = "lead"
 
     def _timed_filler(self, now):
-        gap_needed = {1: 50, 2: 28, 3: 16}[self.cfg.chattiness]
+        gap_needed = {1: 45, 2: 22, 3: 11}[self.cfg.chattiness]
         if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
             return
         self.last_filler = now
