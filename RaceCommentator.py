@@ -213,7 +213,8 @@ class Config(object):
         self.engine = "kokoro"
         self.piper_voice = "en_US-ryan-high"
         self.kokoro_voice = "bm_george"
-        self.kokoro_threads = 4
+        self.kokoro_threads = 2
+        self.slow_switch = False
         self.colour_voice = "bf_emma"
         self.chatterbox_model = "turbo"
         self.pace = 1.0
@@ -238,6 +239,7 @@ class Config(object):
             self.engine = cp.get("voice", "engine", fallback=self.engine).strip().lower() or "kokoro"
             self.kokoro_voice = cp.get("voice", "kokoro_voice", fallback=self.kokoro_voice).strip() or self.kokoro_voice
             self.kokoro_threads = max(1, min(8, cp.getint("voice", "kokoro_threads", fallback=self.kokoro_threads)))
+            self.slow_switch = cp.getboolean("voice", "slow_switch", fallback=self.slow_switch)
             self.colour_voice = cp.get("voice", "colour_voice", fallback=self.colour_voice).strip() or self.colour_voice
             self.pace = max(0.7, min(1.4, cp.getfloat("voice", "pace", fallback=self.pace)))
             self.chatterbox_model = cp.get("voice", "chatterbox_model", fallback=self.chatterbox_model).strip().lower() or "turbo"
@@ -248,12 +250,43 @@ class Config(object):
             log("config: " + str(e))
 
 
+_pending_logs = []        # messages from background threads, written by the game's thread
+_game_thread = [None]     # the thread AC runs the app on (set in acMain)
+
+
 def log(msg):
+    """AC's ac.* functions are not thread-safe: only the game's own thread may call
+    them. Messages from background threads wait here until flush_logs()."""
+    if _game_thread[0] is not None and threading.get_ident() != _game_thread[0]:
+        _pending_logs.append(str(msg))
+        return
     try:
         if ac:
             ac.log("[RaceCommentator] " + str(msg))
     except Exception:
         pass
+
+
+def flush_logs():
+    while _pending_logs:
+        log(_pending_logs.pop(0))
+
+
+_crash_file = None
+
+
+def enable_crash_trace():
+    """If the game dies inside Python code, write where every thread was to
+    crash_trace.txt (Python's faulthandler; costs nothing while running)."""
+    global _crash_file
+    try:
+        import faulthandler
+        _crash_file = open(os.path.join(APP_DIR, "crash_trace.txt"), "a")
+        _crash_file.write("=== session {0}\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
+        _crash_file.flush()
+        faulthandler.enable(file=_crash_file, all_threads=True)
+    except Exception as e:
+        log("crash trace not available: " + repr(e))
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +373,7 @@ class Voice(object):
                  "-ChatterboxDir", os.path.join(APP_DIR, "chatterbox"),
                  "-QwenDir", os.path.join(APP_DIR, "qwen"),
                  "-Pace", "{0:.2f}".format(self.cfg.pace),
+                 "-SlowSwitch", "1" if self.cfg.slow_switch else "0",
                  "-ChatterboxModel", "standard" if self.cfg.chatterbox_model == "standard" else "turbo"]
         if self.cfg.ai_enabled:
             args += ["-Ai", "-Model", self.cfg.ai_model, "-Effort", self.cfg.ai_effort,
@@ -425,11 +459,16 @@ class Voice(object):
         self.wake.set()
         if proc:
             try:
-                proc.stdin.close()
+                # End the helper and its voice engine together, so the voice stops using
+                # the graphics card / CPU at once. taskkill runs on its own (no waiting).
+                import subprocess
+                subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=0x08000000)
             except Exception:
                 pass
             try:
-                proc.terminate()
+                proc.stdin.close()
             except Exception:
                 pass
 
@@ -2455,6 +2494,8 @@ def on_chat(*args):
 
 def acMain(ac_version):
     global appWindow, labels, btn_voice, btn_chat, cfg, voice, brain
+    _game_thread[0] = threading.get_ident()
+    enable_crash_trace()
     cfg = Config()
     voice = Voice(cfg)
     brain = Commentator(cfg, voice, on_line=lambda t: refresh_labels())
@@ -2490,6 +2531,8 @@ _last_err = [0.0]
 
 
 def acUpdate(deltaT):
+    if _pending_logs:
+        flush_logs()
     if not brain:
         return
     try:

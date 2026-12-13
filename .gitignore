@@ -1,6 +1,7 @@
 # runtime output
 commentary_log.txt
 voice_log.txt
+crash_trace.txt
 ai_log.txt
 speaker_state.txt
 __pycache__/

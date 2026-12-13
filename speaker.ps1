@@ -25,7 +25,8 @@ param(
     [string]$KokoroVoice = "bm_george",
     [string]$KokoroVoice2 = "bf_emma",     # second (colour) commentator
     [double]$KokoroSpeed = 1.1,
-    [int]$KokoroThreads = 4,
+    [int]$KokoroThreads = 2,
+    [int]$SlowSwitch = 0,                 # 1 = allow Kokoro (CPU) as a backup voice: if the GPU voice falls behind or will not start
     [string]$ChatterboxDir = "",
     [string]$QwenDir = "",
     [double]$Pace = 1.0,                  # extra speaking speed (Chatterbox and Kokoro)
@@ -222,7 +223,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
                 if ($out -and $out -ne "ERROR" -and (Test-Path $wav)) {
                     $audioSecs = ((Get-Item $wav).Length - 44) / 48000.0
                     Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech ({2}, mood {3})" -f $sw.Elapsed.TotalSeconds, $audioSecs, $(if ($tone) { $tone } else { "-" }), $mood)
-                    if ($Engine -eq "chatterbox" -or $Engine -eq "qwen") { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
+                    if ($SlowSwitch -and ($Engine -eq "chatterbox" -or $Engine -eq "qwen")) { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
                     return $wav
                 }
             }
@@ -283,7 +284,7 @@ if ($Engine -ne "windows") {
         $Engine = "chatterbox"
         $ok = Start-Tts
     }
-    if (-not $ok -and $Engine -eq "chatterbox") {
+    if (-not $ok -and $Engine -eq "chatterbox" -and $SlowSwitch) {   # Kokoro loads the CPU: only if allowed
         Write-Log "Falling back to Kokoro"
         $Engine = "kokoro"
         $ok = Start-Tts
@@ -378,6 +379,42 @@ function Get-AiLine([string]$eventText, [string]$ctx) {
     return $null
 }
 
+# Log any script error instead of dying silently, and keep going.
+trap { Write-Log ("helper error at line {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message); continue }
+
+# ---------------------------------------------------------------- game watch
+# Keep a handle on the game (our parent process), so if the game disappears we can log
+# how it ended: a normal exit or the kind of crash.
+$game = $null
+try {
+    $ppid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
+    $game = [Diagnostics.Process]::GetProcessById([int]$ppid)
+    $null = $game.Handle          # opens the handle now; needed to read the exit code later
+    $gameName = $game.ProcessName
+} catch { $game = $null }
+
+function Write-GameExit {
+    if (-not $game) { return }
+    try {
+        if (-not $game.WaitForExit(3000)) { Write-Log "the game is still running (only the app stopped)"; return }
+        $hex = "{0:X8}" -f [int]$game.ExitCode      # e.g. C0000005
+        $what = switch ($hex) {
+            "00000000" { "closed normally" }
+            "00000001" { "closed with an error" }
+            "00000003" { "aborted (a fatal error inside the game or an app)" }
+            "C0000005" { "CRASHED: access violation" }
+            "C00000FD" { "CRASHED: stack overflow" }
+            "C0000374" { "CRASHED: heap corruption" }
+            "C0000409" { "CRASHED: fast fail / security check" }
+            "C0000017" { "CRASHED: out of memory" }
+            "E06D7363" { "CRASHED: unhandled C++ exception" }
+            "887A0005" { "CRASHED: graphics device removed" }
+            default    { "ended" }
+        }
+        Write-Log ("game ({0}, pid {1}) {2} - exit code 0x{3}" -f $gameName, $game.Id, $what, $hex)
+    } catch { Write-Log ("could not read the game's exit code: " + $_.Exception.Message) }
+}
+
 # ---------------------------------------------------------------- main loop
 [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
 $reader = [Console]::In
@@ -386,7 +423,7 @@ if ($StateFile) { [IO.File]::WriteAllText($StateFile, "0") }
 
 while ($true) {
     $line = $reader.ReadLine()
-    if ($null -eq $line) { Write-Log "lost the connection to the game (it closed or crashed) - stopping"; break }
+    if ($null -eq $line) { Write-Log "lost the connection to the game (it closed or crashed) - stopping"; Write-GameExit; break }
     $line = $line.Trim([char]0xFEFF, [char]0x20, [char]0x09)
     $spoken = ""
     if ($line) {
