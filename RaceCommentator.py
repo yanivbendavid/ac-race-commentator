@@ -620,6 +620,7 @@ class Commentator(object):
         self.session_len = -1.0
         self.last_filler_opt = None
         self.last_classic_opt = None
+        self.opt_used = {}
         self.final_done = False
         self.flag_at = None
         self.last_rundown = 0.0
@@ -1706,18 +1707,26 @@ class Commentator(object):
 
     # Seconds of silence (after the voice has finished) before the running
     # commentary picks something to talk about, per chattiness level.
-    QUIET = {1: 30, 2: 10, 3: 3}
+    # At 3 the next line is prepared while the current one is still being spoken
+    # (the voice reports "not busy" as soon as it starts a line), so the talk is
+    # practically continuous, like a TV commentator.
+    QUIET = {1: 32, 2: 10, 3: 1.5}
 
     def quiet_enough(self, now):
         if self.queue or self.voice.busy(now):
             return False
         gap = self.QUIET[self.cfg.chattiness]
-        return now - self.last_spoken >= gap + 2 and now - self.last_filler >= gap + 2
+        return now - self.last_spoken >= gap and now - self.last_filler >= gap
+
+    # Least time between two calls of the same kind (seconds), so non-stop talk stays varied.
+    OPT_COOLDOWN = {"lead": 30, "closest": 40, "focus": 20, "leaderloc": 30, "speed": 120,
+                    "laps": 60, "ontrack": 60, "classic": 12, "tfocus": 15}
 
     def run_fill(self, now, opts, *args):
         """Try the options (name, function, weight) in a weighted random order,
         avoiding the last one used, until one of them says something."""
-        pool = [o for o in opts if o[0] != self.last_filler_opt] or list(opts)
+        pool = [o for o in opts if o[0] != self.last_filler_opt
+                and now - self.opt_used.get(o[0], -999) >= self.OPT_COOLDOWN.get(o[0], 0)]
         n = len(self.queue)
         while pool:
             total = sum(o[2] for o in pool)
@@ -1730,6 +1739,7 @@ class Commentator(object):
             o[1](now, *args)
             if len(self.queue) > n:
                 self.last_filler_opt = o[0]
+                self.opt_used[o[0]] = now
                 return True
         return False
 
@@ -1757,7 +1767,7 @@ class Commentator(object):
         if not cands:
             return
         idx = min(cands, key=lambda i: self.cars[i].mentioned)
-        if now - self.cars[idx].mentioned < 45:
+        if now - self.cars[idx].mentioned < 30:
             return
         c = self.cars[idx]
         p = order.index(idx)
