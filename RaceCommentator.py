@@ -96,7 +96,7 @@ TONE_RULES = [
     ("drama", r"\b(contact|come together|coming together|crash|spins?|spun|carnage|chaos|"
               r"into the wall|barriers?|off the track|goes off|runs? wide|ran wide|big moment|"
               r"wrong way|stopped|stranded|lost it|incident|yellow|in trouble|out of shape|"
-              r"half spin|grass|gravel|damage)\b"),
+              r"half spin|grass|gravel|damage|moment for|slide|sideways|locks up|lock-up|twitch|ragged)\b"),
     ("lead", r"\b(takes the lead|into the lead|new leader|leads the race|pole position|"
              r"provisional pole|on pole|new fastest|fastest lap|purple|straight to the top)\b"),
     ("battle", r"\b(looking for a way|trying to find a way|nose to tail)\b"),
@@ -540,6 +540,16 @@ class Car(object):
         self.pit_changed = -999.0
         self.finished = False
         self.gap_hist = []         # (time, gap to car ahead)
+        # lap timing for live "up / down on the best" calls
+        self.prev_lap = 0
+        self.lap_start = None      # wall time this lap started (None until a lap is seen starting)
+        self.laptime_ms = 0        # AC's running lap time, when it gives one
+        self.cur_trace = []        # (spline, seconds into the lap)
+        self.best_trace = None     # trace of the best lap
+        self.pending_trace = None  # (time, trace) waiting for the lap time to update
+        self.last_trace_t = 0.0
+        self.last_wobble = -999.0
+        self.mentioned = -999.0    # last time the running commentary talked about this car
 
 
 class Line(object):
@@ -609,10 +619,14 @@ class Commentator(object):
         self.pole_idx = None
         self.session_len = -1.0
         self.last_filler_opt = None
+        self.last_classic_opt = None
         self.final_done = False
         self.flag_at = None
         self.last_rundown = 0.0
         self.top_word = "pole"
+        self.recent_laps = []       # (time, car) of completed laps, for lap-time calls
+        self.lap_called = {}        # car -> lap count whose time was already called
+        self.last_wobble_call = -999.0
 
     # -- speech queue -------------------------------------------------------
     def pick(self, key, options):
@@ -803,9 +817,16 @@ class Commentator(object):
             c.speed = ac.getCarState(i, acsys.CS.SpeedKMH)
             c.best = int(ac.getCarState(i, acsys.CS.BestLap))
             c.last = int(ac.getCarState(i, acsys.CS.LastLap))
+            try:
+                c.laptime_ms = int(ac.getCarState(i, acsys.CS.LapTime))
+            except Exception:
+                c.laptime_ms = 0
             if is_new:
                 c.seen_lap = c.lap
                 c.seen_best = c.best
+                c.prev_lap = c.lap
+            else:
+                self.track_lap(c, now)
             c.pos = ac.getCarRealTimeLeaderboardPosition(i)
             in_pit = bool(ac.isCarInPitline(i))
             if in_pit != c.in_pit and not is_new:
@@ -836,6 +857,61 @@ class Commentator(object):
         for c in self.cars.values():
             if counts.get(c.surname, 0) > 1:
                 c.surname = c.name
+
+    # -- lap timing (live delta to each car's best lap) ---------------------------
+    def lap_elapsed(self, c, now):
+        if c.laptime_ms > 0:
+            return c.laptime_ms / 1000.0
+        return (now - c.lap_start) if c.lap_start is not None else -1.0
+
+    def track_lap(self, c, now):
+        if c.lap > c.prev_lap:
+            # a lap was completed: keep its trace until AC's lap times update
+            if c.lap_start is not None and len(c.cur_trace) > 20:
+                c.pending_trace = (now, c.cur_trace)
+            c.prev_lap = c.lap
+            c.lap_start = now
+            c.cur_trace = []
+            c.last_trace_t = 0.0
+            self.recent_laps.append((now, c.idx))
+            self.recent_laps = self.recent_laps[-40:]
+        elif c.lap < c.prev_lap:
+            c.prev_lap = c.lap
+            c.lap_start = None
+            c.cur_trace = []
+        if c.pending_trace and now - c.pending_trace[0] > 1.0:
+            if c.best > 0 and c.last == c.best and not c.in_pit:
+                c.best_trace = c.pending_trace[1]
+            c.pending_trace = None
+        if c.in_pit:
+            c.lap_start = None          # out-laps and pit stops are not timed laps
+            c.cur_trace = []
+            return
+        if c.lap_start is None and c.laptime_ms <= 0:
+            return
+        if now - c.last_trace_t >= 0.4:
+            el = self.lap_elapsed(c, now)
+            if el >= 0 and (not c.cur_trace or c.spline > c.cur_trace[-1][0]):
+                c.cur_trace.append((c.spline, el))
+                c.last_trace_t = now
+
+    def live_delta(self, c, now):
+        """Seconds up (-) or down (+) on the car's best lap at this point, or None."""
+        bt = c.best_trace
+        if not bt or c.in_pit or not c.cur_trace or not (0.12 < c.spline < 0.97):
+            return None
+        el = self.lap_elapsed(c, now)
+        if el < 5:
+            return None
+        s = c.spline
+        for k in range(1, len(bt)):
+            s0, t0 = bt[k - 1]
+            s1, t1 = bt[k]
+            if s0 <= s <= s1 and s1 > s0:
+                ref = t0 + (t1 - t0) * (s - s0) / (s1 - s0)
+                d = el - ref
+                return d if abs(d) < 8 else None
+        return None
 
     def order(self):
         return [c.idx for c in sorted(self.cars.values(), key=lambda c: (c.pos, -c.dist))]
@@ -1307,6 +1383,14 @@ class Commentator(object):
                     continue
             else:
                 c.stop_since = None
+            # smaller moments: a slide, a wiggle, a lock-up (light call, no incident)
+            if (not kind and c.inc_state is None and tm is not None and exp > 60 and c.speed > 40
+                    and drop > 28 and c.speed < exp * 0.84 and c.speed < exp - 18
+                    and now - c.last_wobble > 40 and now - self.last_wobble_call > 9
+                    and now - c.hard_decel > 0.5 and now - c.last_inc_call > 15):
+                c.last_wobble = now
+                self.last_wobble_call = now
+                self.call_wobble(c, now)
             if kind and now - c.last_inc_call > 25:
                 c.inc_state = kind
                 c.inc_at = now
@@ -1324,6 +1408,21 @@ class Commentator(object):
         if self.pending_inc and now - self.pending_inc[0][0] > 0.9:
             batch, self.pending_inc = self.pending_inc, []
             self.call_incident(batch, now, race, L)
+
+    def call_wobble(self, c, now):
+        loc = self.where(c.idx)
+        L = (" " + loc) if loc else ""
+        t = self.pick("wobble", [
+            "Little moment for {A}{L}!",
+            "Bit of a slide there for {A}{L}.",
+            "{A} locks up{L}, just runs a touch deep.",
+            "Oh, a twitch from {A}{L}, caught it though.",
+            "{A} gets it a little bit sideways{L}!",
+            "Ragged moment from {A}{L}, that'll cost a few tenths.",
+        ])
+        prio = 32 + (25 if c.idx == self.focused else 0) + (10 if c.pos <= 3 else 0)
+        self.say(t.format(A=c.short, L=L), prio, 4, key=("wobble", c.idx), now=now, mood=2)
+        c.mentioned = now
 
     def call_incident(self, batch, now, race, L):
         seen, items = set(), []
@@ -1605,24 +1704,182 @@ class Commentator(object):
         finally:
             self.say_who = "lead"
 
+    # Seconds of silence (after the voice has finished) before the running
+    # commentary picks something to talk about, per chattiness level.
+    QUIET = {1: 30, 2: 10, 3: 3}
+
+    def quiet_enough(self, now):
+        if self.queue or self.voice.busy(now):
+            return False
+        gap = self.QUIET[self.cfg.chattiness]
+        return now - self.last_spoken >= gap + 2 and now - self.last_filler >= gap + 2
+
+    def run_fill(self, now, opts, *args):
+        """Try the options (name, function, weight) in a weighted random order,
+        avoiding the last one used, until one of them says something."""
+        pool = [o for o in opts if o[0] != self.last_filler_opt] or list(opts)
+        n = len(self.queue)
+        while pool:
+            total = sum(o[2] for o in pool)
+            r = random.random() * total
+            for o in pool:
+                r -= o[2]
+                if r <= 0:
+                    break
+            pool.remove(o)
+            o[1](now, *args)
+            if len(self.queue) > n:
+                self.last_filler_opt = o[0]
+                return True
+        return False
+
     def _filler(self, now, order):
-        gap_needed = {1: 40, 2: 20, 3: 10}[self.cfg.chattiness]
-        if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
+        if not self.quiet_enough(now):
             return
         self.last_filler = now
-        opts = []
+        opts = [("field", self.fill_field, 4), ("pair", self.fill_pair, 3),
+                ("laptime", self.fill_laptime, 3), ("trend", self.fill_trend, 3),
+                ("leaderloc", self.fill_leader_loc, 1.5)]
         if len(order) > 1:
-            opts.append(self.fill_lead)
-            opts.append(self.fill_closest)
+            opts.append(("lead", self.fill_lead, 1.5))
+            opts.append(("closest", self.fill_closest, 1))
         if self.focused in self.cars:
-            opts.append(self.fill_focus)
-            opts.append(self.fill_focus)
+            opts.append(("focus", self.fill_focus, 3))
         if self.top_speed[1] in self.cars and self.top_speed[0] > 100:
-            opts.append(self.fill_speed)
+            opts.append(("speed", self.fill_speed, 0.4))
         if self.total_laps:
-            opts.append(self.fill_laps)
-        if opts:
-            random.choice(opts)(now, order)
+            opts.append(("laps", self.fill_laps, 0.5))
+        self.run_fill(now, opts, order)
+
+    def fill_field(self, now, order):
+        """Talk about a car nobody has mentioned for a while, anywhere in the field."""
+        cands = [idx for idx in order[1:] if not self.cars[idx].in_pit and idx != self.focused]
+        if not cands:
+            return
+        idx = min(cands, key=lambda i: self.cars[i].mentioned)
+        if now - self.cars[idx].mentioned < 45:
+            return
+        c = self.cars[idx]
+        p = order.index(idx)
+        ahead = order[p - 1]
+        g = self.gap_seconds(ahead, idx)
+        loc = self.where(idx)
+        L = (" " + loc) if loc else ""
+        if g > 30:
+            t = self.pick("ff_far", ["{N} running {P} at the moment{L}.",
+                                     "Further down, {N} is {P}{L}."])
+        else:
+            t = self.pick("ff", [
+                "{N} running {P}, {G} behind {A}.",
+                "Let's check on {N}, in {P} at the moment, {G} off {A}.",
+                "{N} holding {P}{L}, {G} back from {A}.",
+                "{N} up to {P} so far, chasing {A}, {G} the gap.",
+                "There's {N}{L}, {P}, and {G} adrift of {A}.",
+            ])
+        self.say(t.format(N=c.short, P=ordinal(p), G=fmt_gap(g), A=self.nm(ahead), L=L), 9, 5, now=now)
+        c.mentioned = now
+
+    def fill_pair(self, now, order):
+        """A close fight somewhere behind the front runners."""
+        pairs = []
+        for i in range(2, len(order) - 1):
+            a, b = order[i], order[i + 1]
+            if self.cars[a].in_pit or self.cars[b].in_pit:
+                continue
+            g = self.gap_seconds(a, b)
+            if g < 1.5 and now - self.pair_called.get(("fp", a, b), -999) > 60:
+                pairs.append((g, i, a, b))
+        if not pairs:
+            return
+        g, i, a, b = random.choice(pairs)
+        self.pair_called[("fp", a, b)] = now
+        loc = self.where(b)
+        L = (" " + loc) if loc else ""
+        t = self.pick("fp", [
+            "Down in {P}, {B} is right with {A}{L}, {G} between them.",
+            "Further back, a good fight for {P}: {A}, with {B} just {G} behind.",
+            "Keep an eye on {B}, all over {A} in the fight for {P}.",
+            "{A} and {B} nose to tail{L}, that's the battle for {P}.",
+        ])
+        self.say(t.format(A=self.nm(a), B=self.nm(b), P=ordinal(i), G=fmt_gap(g), L=L), 11, 5, now=now)
+        self.cars[a].mentioned = self.cars[b].mentioned = now
+
+    def fill_laptime(self, now, order):
+        """The lap time a car has just done."""
+        cands = []
+        for t0, idx in self.recent_laps:
+            c = self.cars.get(idx)
+            if c is None or now - t0 > 30 or now - t0 < 1.2 or c.last <= 0 or c.in_pit:
+                continue
+            if self.lap_called.get(idx) == c.lap:
+                continue
+            cands.append(idx)
+        if not cands:
+            return
+        idx = random.choice(cands[-6:])
+        c = self.cars[idx]
+        self.lap_called[idx] = c.lap
+        p = order.index(idx) if idx in order else c.pos
+        extra = ""
+        if c.last == c.best:
+            extra = self.pick("flt_pb", [" A personal best.", " That's the best lap so far for {N}."])
+        elif c.best > 0 and c.last - c.best < 3000:
+            extra = " {D} off the best.".format(D=fmt_gap((c.last - c.best) / 1000.0, fine=True))
+        t = self.pick("flt", [
+            "{N}, a {T} on that last lap, running {P}.",
+            "A {T} for {N} there, in {P}.",
+            "{N} crosses the line, a {T}, still {P}.",
+        ])
+        self.say_t(t + extra.replace("{N}", c.short), c.last, 10, 6, now=now, N=c.short, P=ordinal(p))
+        c.mentioned = now
+
+    def fill_trend(self, now, order):
+        """Who is catching whom, who is pulling away."""
+        opts = []
+        for i in range(len(order) - 1):
+            a, b = order[i], order[i + 1]
+            cb = self.cars[b]
+            hist = [h for h in cb.gap_hist if h[2] == a and now - h[0] >= 9]
+            if not hist or cb.in_pit or self.cars[a].in_pit:
+                continue
+            g = self.gap_seconds(a, b)
+            d = hist[0][1] - g          # > 0: closing
+            if g < 6 and abs(d) >= 0.3 and now - self.pair_called.get(("tr", a, b), -999) > 50:
+                opts.append((abs(d) + (1 if self.focused in (a, b) else 0), i, a, b, g, d))
+        if not opts:
+            return
+        opts.sort(reverse=True)
+        _, i, a, b, g, d = opts[0] if random.random() < 0.6 else random.choice(opts)
+        self.pair_called[("tr", a, b)] = now
+        if d > 0:
+            t = self.pick("trc", [
+                "{B} chipping away at {A}, {D} quicker over the last few corners. The gap, {G}.",
+                "{B} is the faster car right now, {G} behind {A} and closing.",
+                "{A} has {B} coming, the gap down to {G}.",
+            ])
+        else:
+            t = self.pick("trp", [
+                "{A} edging away from {B}, the gap out to {G}.",
+                "{B} losing touch with {A} a little, it's {G} now.",
+                "{A} has found some pace, {G} clear of {B} now.",
+            ])
+        self.say(t.format(A=self.nm(a), B=self.nm(b), D=fmt_gap(abs(d)), G=fmt_gap(g), P=ordinal(i)),
+                 12 + (10 if self.focused in (a, b) else 0), 5, now=now)
+        self.cars[a].mentioned = self.cars[b].mentioned = now
+
+    def fill_leader_loc(self, now, order):
+        if len(order) < 2:
+            return
+        loc = self.where(order[0])
+        if not loc:
+            return
+        g = self.gap_seconds(order[0], order[1])
+        t = self.pick("fll", [
+            "{A} leads {L}, {G} in hand over {B}.",
+            "Here's the leader, {A}, {L}, with {B} {G} back.",
+            "{A} still out front {L}, {B} following, {G} behind.",
+        ])
+        self.say(t.format(A=self.nm(order[0]), B=self.nm(order[1]), G=fmt_gap(g), L=loc), 9, 5, now=now)
 
     def fill_lead(self, now, order):
         g = self.gap_seconds(order[0], order[1])
@@ -1918,10 +2175,179 @@ class Commentator(object):
             self.say_who = "lead"
 
     def _timed_filler(self, now):
-        gap_needed = {1: 45, 2: 22, 3: 11}[self.cfg.chattiness]
-        if self.queue or now - self.last_spoken < gap_needed or now - self.last_filler < gap_needed:
+        if not self.quiet_enough(now):
             return
         self.last_filler = now
+        opts = [("flying", self.tf_flying, 5), ("sheet", self.tf_sheet, 3),
+                ("tlap", self.tf_lap, 2.5), ("ontrack", self.tf_ontrack, 1),
+                ("classic", self.tf_classic, 3)]
+        if self.focused in self.cars:
+            opts.append(("tfocus", self.tf_focus_live, 2.5))
+        if len(self.timed_ranking()) < 3:
+            # early on, before the times come in: who is out there, and the circuit
+            opts += [("outlap", self.tf_outlap, 4), ("track", self.tf_track, 1.5)]
+        self.run_fill(now, opts)
+
+    def tf_outlap(self, now):
+        """A car out on track without a lap time yet: where it is."""
+        cands = [c for c in self.cars.values() if not c.in_pit and c.speed > 30 and now - c.mentioned > 25]
+        if not cands:
+            return
+        c = min(cands, key=lambda x: x.mentioned)
+        loc = self.where(c.idx)
+        L = (" " + loc) if loc else ""
+        if c.best > 0:
+            t = self.pick("outl_b", ["{N} back out there{L}, looking to improve on a {T}.",
+                                     "{N}{L}, the time to beat for now a {T}."])
+            self.say_t(t, c.best, 9, 6, now=now, N=c.short, L=L)
+        elif c.laps_done_session >= 1 or c.push_called:
+            t = self.pick("outl_f", ["{N} on a first flying lap{L}, no time on the board yet.",
+                                     "{N}{L}, pushing now, looking for a first banker lap."])
+            self.say(t.format(N=c.short, L=L), 10, 6, now=now)
+        else:
+            t = self.pick("outl", [
+                "{N} out on track{L}, building tyre temperature.",
+                "There's {N}{L}, on the out lap, getting everything up to temperature.",
+                "{N}{L}, warming up for a first proper run.",
+                "Here's {N}{L}, no time on the board yet, this lap is all about preparation.",
+            ])
+            self.say(t.format(N=c.short, L=L), 9, 6, now=now)
+        c.mentioned = now
+
+    def tf_track(self, now):
+        """A word about the circuit (a couple of times per session at most)."""
+        tm = self.tmap
+        if tm is None or not tm.ok or now - self.pair_called.get("trackinfo", -999) < 240:
+            return
+        self.pair_called["trackinfo"] = now
+        km = (tm.length or self.track_len) / 1000.0
+        names = [c.name for c in tm.corners if c.name and not c.name.lower().startswith("turn")]
+        bits = []
+        if km > 0.5:
+            bits.append("{0:.1f} kilometres a lap here at {1}".format(km, self.track_name))
+        if len(tm.corners) >= 3:
+            bits.append("{0} corners to get right".format(len(tm.corners)))
+        if not bits:
+            return
+        t = "{0}.".format(", and ".join(bits))
+        if names:
+            key = random.choice(names)
+            t += " " + random.choice(["{0} is the one where you can make or lose a lap.",
+                                      "Watch {0}, plenty of time to be found there.",
+                                      "Get {0} right and the lap time comes."]).format(key)
+        self.say(t[:1].upper() + t[1:], 8, 8, now=now)
+
+    def tf_flying(self, now, focus_only=False):
+        """Live delta of a car on a flying lap against its best."""
+        ranking = self.timed_ranking()
+        top = [c.idx for c in ranking[:5]]
+        cands = []
+        for c in self.cars.values():
+            if focus_only and c.idx != self.focused:
+                continue
+            d = self.live_delta(c, now)
+            if d is None or now - self.pair_called.get(("fly", c.idx), -999) < 25:
+                continue
+            w = abs(d) + (2 if c.idx == self.focused else 0) + (1 if c.idx in top else 0)
+            cands.append((w, c, d))
+        if not cands:
+            return
+        cands.sort(key=lambda x: -x[0])
+        _, c, d = cands[0] if random.random() < 0.7 else random.choice(cands)
+        self.pair_called[("fly", c.idx)] = now
+        loc = self.where(c.idx)
+        L = (" " + loc) if loc else ""
+        D = fmt_gap(abs(d), fine=True)
+        if d < -0.05:
+            t = self.pick("fly_up", [
+                "{N} on a flying lap, and {D} up on the best{L}! This could be quick.",
+                "Looking good for {N}, {D} up{L}, keep it together...",
+                "{N} is finding time, {D} up{L}.",
+            ])
+            prio = 22
+        elif d > 0.05:
+            t = self.pick("fly_dn", [
+                "{N} {D} down{L}, not the best lap so far.",
+                "{N} losing a little{L}, {D} off the pace of the best.",
+                "{D} down for {N}{L}, that lap might not count for much.",
+            ])
+            prio = 14
+        else:
+            t = self.pick("fly_eq", [
+                "{N} right on the pace of the best{L}, a matter of hundredths.",
+                "Nothing in it for {N}{L}, level with the best lap.",
+            ])
+            prio = 18
+        if c.idx == self.focused:
+            prio += 15
+        self.say(t.format(N=c.short, D=D, L=L), prio, 4, key=("fly", c.idx), now=now)
+        c.mentioned = now
+
+    def tf_focus_live(self, now):
+        self.tf_flying(now, focus_only=True)
+
+    def tf_sheet(self, now):
+        """Someone on the timesheet nobody has mentioned for a while."""
+        ranking = self.timed_ranking()
+        if len(ranking) < 2:
+            return
+        cands = [c for c in ranking[1:] if now - c.mentioned > 50]
+        if not cands:
+            return
+        c = min(cands, key=lambda x: x.mentioned)
+        p = [x.idx for x in ranking].index(c.idx)
+        g = (c.best - ranking[0].best) / 1000.0
+        t = self.pick("sheet", [
+            "{N} is {P} on the timesheet, a {T}, {G} off {TOP}.",
+            "{N} sits {P} for now with a {T}.",
+            "Down in {P}, {N}, a {T}, {G} away from {A}.",
+        ])
+        self.say_t(t, c.best, 9, 6, now=now, N=c.short, P=ordinal(p), G=fmt_gap(g, fine=True),
+                   TOP=self.top_word, A=ranking[0].short)
+        c.mentioned = now
+
+    def tf_lap(self, now):
+        """A lap just completed that did not improve (improvements are called elsewhere)."""
+        cands = []
+        for t0, idx in self.recent_laps:
+            c = self.cars.get(idx)
+            if c is None or now - t0 > 25 or now - t0 < 1.5 or c.last <= 0 or c.best <= 0:
+                continue
+            if self.lap_called.get(idx) == c.lap or c.last == c.best:
+                continue
+            if c.last - c.best > 4000:
+                continue                # an out-lap or a slow lap: not worth a call
+            cands.append(idx)
+        if not cands:
+            return
+        c = self.cars[random.choice(cands[-6:])]
+        self.lap_called[c.idx] = c.lap
+        t = self.pick("tlap", [
+            "{N} with a {T}, {G} away from a personal best.",
+            "A {T} for {N}, no improvement, {G} down.",
+            "{N} completes the lap, a {T}. Not quite there, {G} slower.",
+        ])
+        self.say_t(t, c.last, 10, 6, now=now, N=c.short, G=fmt_gap((c.last - c.best) / 1000.0, fine=True))
+        c.mentioned = now
+
+    def tf_ontrack(self, now):
+        on = [c for c in self.cars.values() if not c.in_pit]
+        box = len(self.cars) - len(on)
+        if not on or now - self.pair_called.get("ontrack", -999) < 90:
+            return
+        self.pair_called["ontrack"] = now
+        if box == 0:
+            t = "Everyone is out on track now, all {0} cars.".format(len(on))
+        elif len(on) == 1:
+            t = "Just one car out on track at the moment, {0}.".format(on[0].short)
+        else:
+            t = random.choice([
+                "{0} cars out on track right now, {1} still in the pits.",
+                "Busy out there, {0} cars circulating, {1} sitting in the garage.",
+            ]).format(len(on), box)
+        self.say(t, 8, 6, now=now)
+
+    def tf_classic(self, now):
         ranking = self.timed_ranking()
         opts = []
         if len(ranking) >= 3:
@@ -1929,17 +2355,18 @@ class Commentator(object):
             opts.append("spread")
         if self.focused in self.cars:
             opts += ["focus", "focus"]
-        if self.time_left > 90 and all(abs(self.time_left - m) > 45 for m in (600, 300, 120, 60)):
+        if self.time_left > 90 and now - self.pair_called.get("clock", -999) > 80 and \
+                all(abs(self.time_left - m) > 45 for m in (600, 300, 120, 60)):
             opts.append("time")
         notime = len([c for c in self.cars.values() if c.best <= 0])
         if notime >= 2 and ranking:
             opts.append("notime")
         if not opts:
             return
-        if len(set(opts)) > 1 and self.last_filler_opt in opts:
-            opts = [x for x in opts if x != self.last_filler_opt]
+        if len(set(opts)) > 1 and self.last_classic_opt in opts:
+            opts = [x for x in opts if x != self.last_classic_opt]
         o = random.choice(opts)
-        self.last_filler_opt = o
+        self.last_classic_opt = o
         if o == "top3":
             a, b, c = ranking[0], ranking[1], ranking[2]
             t = self.pick("f_top3", [
@@ -1956,6 +2383,9 @@ class Commentator(object):
             f = self.cars[self.focused]
             idxs = [x.idx for x in ranking]
             if f.best <= 0:
+                if now - self.pair_called.get("notime_f", -999) < 60:
+                    return
+                self.pair_called["notime_f"] = now
                 self.say("{0} still to set a time.".format(f.short), 12, 6, now=now)
             elif idxs and idxs[0] == f.idx:
                 self.say("{0} sitting on {1} at the moment.".format(f.short, self.top_word), 12, 6, now=now)
@@ -1968,6 +2398,7 @@ class Commentator(object):
                 ]).format(F=f.short, P=ordinal(p), G=g, TOP=self.top_word, A=ranking[0].short),
                     12, 6, now=now)
         elif o == "time":
+            self.pair_called["clock"] = now
             m = int(self.time_left // 60)
             self.say("{0} minutes left on the clock.".format(m) if m > 1 else "About a minute to go.",
                      8, 6, now=now)
