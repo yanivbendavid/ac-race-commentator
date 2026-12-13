@@ -1,15 +1,23 @@
 # Race Commentator for Assetto Corsa
 
 A Python app for Assetto Corsa (Content Manager / Custom Shaders Patch) that commentates
-races and qualifying out loud, live, from the game's telemetry:
+races and qualifying out loud, live, from the game's telemetry, with a natural human voice
+(Qwen3-TTS) that runs on your own NVIDIA graphics card.
 
+**Install: download the zip from the [latest release](../../releases/latest) and follow
+[INSTALL.md](INSTALL.md)** - extract, double-click `Install-Voice.bat`, tick the app in Content
+Manager.
+
+- Talks almost non-stop like a TV commentator: names across the whole field, lap times, gaps
+  growing and shrinking, live "up on the best" calls on qualifying laps, slides and lock-ups.
 - Overtakes, battles, lead changes, pit stops, lap and finish calls, qualifying improvements and timesheets.
 - **Where** it happens: corner names from the track's `data/sections.ini`, or "Turn N" detected from
   the AI racing line (`ai/fast_lane.ai`). For example: "Norris takes the lead into Remus!"
 - **Incidents**: spins, offs, contact between cars, cars stopped on track, rejoins and positions lost,
   yellow flags. Detected by comparing each car's speed with the expected racing speed at that point.
 - Full driver names on first mention, then surnames.
-- Excitement levels: calm updates are calm; lead changes, contact and the finish get a bigger delivery.
+- A tone for every kind of event: a warm welcome, an explosive start, tense battles, thrilled
+  overtakes, alarmed crashes and spins, an electric final lap and a jubilant win.
 - Optional AI mode: Claude writes each line from the race situation (needs an Anthropic API key).
 
 ## Files
@@ -26,10 +34,17 @@ races and qualifying out loud, live, from the game's telemetry:
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
+| `install_voice.ps1`, `Install-Voice.bat` | One-click setup of the Qwen voice (Python, packages, model) inside the app folder. |
+| `qwen/requirements.txt` | The exact package versions the Qwen voice is tested with. |
+| `tools/build_release.ps1` | Builds the release zip. |
 
 The game never waits on the voice: all communication with the helper happens on a background thread.
 
-## Install
+## Manual install (from the source)
+
+The release zip and [INSTALL.md](INSTALL.md) are the easy way. From the source, the layout is:
+`qwen_engine.py` and `pace.py` go in `qwen/`, `chatterbox_engine.py` and `pace.py` in
+`chatterbox/`, `kokoro_engine.py` in `kokoro/` (`tools/build_release.ps1` builds that layout).
 
 1. Copy this folder to `assettocorsa/apps/python/RaceCommentator/`.
 2. Enable it: in `Documents/Assetto Corsa/cfg/python.ini` add
@@ -39,11 +54,11 @@ The game never waits on the voice: all communication with the helper happens on 
    ```
    (or tick it in Content Manager's Python apps settings).
 3. Install a voice engine (not in this repository because of size):
-   - **Qwen3-TTS** (default, most natural, NVIDIA GPU): a portable Python 3.12 in `qwen/python`
-     with `torch==2.6.0`/`torchaudio==2.6.0` (CUDA 12.4 build), `faster-qwen3-tts==0.5.4`,
-     `transformers==5.15.1` (newer releases break Qwen's audio codec), `sentencepiece` and
-     `tiktoken`. The model `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (~2.3 GB) goes in `qwen/hf`
-     (`HF_HOME`).
+   - **Qwen3-TTS** (default, most natural, NVIDIA GPU): run `install_voice.ps1`. It puts a
+     portable Python 3.12 in `qwen/python` with the packages in `qwen/requirements.txt`
+     (PyTorch 2.6 CUDA 12.4, `faster-qwen3-tts`, `transformers==5.15.1` - newer releases break
+     Qwen's audio codec), and the model `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (~2.3 GB) in
+     `qwen/models/Qwen3-TTS-12Hz-0.6B-Base`.
    - **Chatterbox Turbo** (first fallback, NVIDIA GPU): a portable Python 3.12 in
      `chatterbox/python` with `torch==2.6.0`/`torchaudio==2.6.0` (CUDA 12.4 build) and
      `chatterbox-tts==0.1.7`. The model (`ResembleAI/chatterbox-turbo`, ~3.8 GB) downloads to
@@ -60,7 +75,7 @@ and notes it in `voice_log.txt`.
 
 - `engine` = `qwen` | `chatterbox` | `kokoro` | `piper` | `windows`
 - `chatterbox_model` = `turbo` (keeps up in-game) | `standard` (emotion dial, too slow in-game)
-- `pace` = speaking speed on top of the built-in commentator pace (1.0 default, 0.9 calmer, 1.1 faster)
-- `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3
+- `pace` = speaking speed (1.0 default, 0.9 calmer, 1.1 faster)
+- `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3 (3 = almost non-stop, the default)
 - `colour_commentator` = 0 or 1 (second voice reacting; best left 0 with Chatterbox)
 - `[ai] enabled` = 1 for Claude-written lines (uses the `ANTHROPIC_API_KEY` environment variable)

@@ -1,0 +1,14 @@
+# Python packages for the Qwen3-TTS voice (installed by install_voice.ps1 into qwen\python).
+# These exact versions are tested together; newer transformers releases break Qwen's audio codec.
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+faster-qwen3-tts==0.5.4
+qwen-tts-hf==0.1.1.post1
+transformers==5.15.1
+accelerate==1.12.0
+huggingface_hub==1.33.0
+sentencepiece==0.2.3
+tiktoken==0.14.0
+soundfile==0.14.0
+numpy==2.5.5

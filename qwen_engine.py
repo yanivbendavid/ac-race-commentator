@@ -60,6 +60,20 @@ def style_for(tone, mood):
     return STYLE[max(0, min(3, mood))]
 
 
+MODEL_NAME = "Qwen3-TTS-12Hz-0.6B-Base"
+
+
+def find_model(here, wanted):
+    """The model folder in qwen/models (installer or manual download), else the
+    Hugging Face cache in qwen/hf."""
+    if wanted:
+        return wanted
+    local = os.path.join(here, "models", MODEL_NAME)
+    if os.path.isfile(os.path.join(local, "config.json")):
+        return local
+    return "Qwen/" + MODEL_NAME
+
+
 def lower_priority():
     try:
         k32 = ctypes.windll.kernel32
@@ -86,7 +100,8 @@ def write_wav(path, audio, sample_rate):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--voices", required=True, help="folder with commentator.wav and commentator.txt")
-    ap.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+    ap.add_argument("--model", default="",
+                    help="model folder or Hugging Face id (default: the folder qwen/models/" + MODEL_NAME + ")")
     ap.add_argument("--pace", type=float, default=1.0, help="speaking speed (1.0 = natural)")
     ap.add_argument("--clone", default="icl", choices=["icl", "xvec"],
                     help="icl: closest copy of the voice; xvec: lighter and faster")
@@ -111,7 +126,7 @@ def main():
     torch.set_num_threads(2)
     from faster_qwen3_tts import FasterQwen3TTS
 
-    model = FasterQwen3TTS.from_pretrained(args.model, device="cuda")
+    model = FasterQwen3TTS.from_pretrained(find_model(here, args.model), device="cuda")
     ref_audio = os.path.join(args.voices, "commentator.wav")
     with open(os.path.join(args.voices, "commentator.txt"), encoding="utf-8") as f:
         ref_text = f.read().strip()

@@ -21,3 +21,5 @@ chatterbox/hf/
 qwen/python/
 qwen/hf/
 piper/
+dist/
+qwen/models/
