@@ -302,6 +302,7 @@ class Voice(object):
                  "-KokoroSpeed", "{0:.2f}".format(max(0.5, min(2.0, self.cfg.speed))),
                  "-KokoroThreads", str(self.cfg.kokoro_threads),
                  "-ChatterboxDir", os.path.join(APP_DIR, "chatterbox"),
+                 "-QwenDir", os.path.join(APP_DIR, "qwen"),
                  "-Pace", "{0:.2f}".format(self.pace),
                  "-ChatterboxModel", "standard" if self.cfg.chatterbox_model == "standard" else "turbo"]
         if self.cfg.ai_enabled:

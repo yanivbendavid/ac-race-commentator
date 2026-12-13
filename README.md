@@ -19,8 +19,10 @@ races and qualifying out loud, live, from the game's telemetry:
 | `RaceCommentator.py` | The AC app (runs on AC's embedded Python 3.3). Reads telemetry, decides what to say. |
 | `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
+| `qwen_engine.py` | Qwen3-TTS neural voice (default, most natural), runs on the GPU. Goes in `qwen/`. |
+| `qwen/voices/commentator.wav` + `.txt` | The commentator's voice and the words spoken in it. Made once with Qwen's VoiceDesign model from the description "a male British motorsport TV commentator in his forties; warm, clear, energetic and quick, like a live Formula One broadcast". |
 | `chatterbox_engine.py` | Chatterbox (Turbo) neural voice, runs on the GPU. Goes in `chatterbox/`. |
-| `pace.py` | Speeds speech up to race-commentator pace without changing pitch, and trims dead air. Goes in `chatterbox/`. |
+| `pace.py` | Speeds speech up to race-commentator pace without changing pitch, and trims dead air. Goes in `chatterbox/` and `qwen/`. |
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
@@ -37,7 +39,12 @@ The game never waits on the voice: all communication with the helper happens on 
    ```
    (or tick it in Content Manager's Python apps settings).
 3. Install a voice engine (not in this repository because of size):
-   - **Chatterbox Turbo** (default, most human, NVIDIA GPU): a portable Python 3.12 in
+   - **Qwen3-TTS** (default, most natural, NVIDIA GPU): a portable Python 3.12 in `qwen/python`
+     with `torch==2.6.0`/`torchaudio==2.6.0` (CUDA 12.4 build), `faster-qwen3-tts==0.5.4`,
+     `transformers==5.15.1` (newer releases break Qwen's audio codec), `sentencepiece` and
+     `tiktoken`. The model `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (~2.3 GB) goes in `qwen/hf`
+     (`HF_HOME`).
+   - **Chatterbox Turbo** (first fallback, NVIDIA GPU): a portable Python 3.12 in
      `chatterbox/python` with `torch==2.6.0`/`torchaudio==2.6.0` (CUDA 12.4 build) and
      `chatterbox-tts==0.1.7`. The model (`ResembleAI/chatterbox-turbo`, ~3.8 GB) downloads to
      `chatterbox/hf` on first run with `HF_HOME` set there.
@@ -45,12 +52,13 @@ The game never waits on the voice: all communication with the helper happens on 
      `kokoro-v1.0.int8.onnx` plus `voices-v1.0.bin` in `kokoro/model`.
    - Without either, it falls back to the Windows voice.
 
-If Chatterbox can't keep up during a race (the game shares the GPU), it switches itself to Kokoro
+If Qwen won't start it uses Chatterbox. If the GPU voice can't keep up during a race (the game
+shares the GPU), it switches itself to Kokoro
 and notes it in `voice_log.txt`.
 
 ## Settings (config.ini)
 
-- `engine` = `chatterbox` | `kokoro` | `piper` | `windows`
+- `engine` = `qwen` | `chatterbox` | `kokoro` | `piper` | `windows`
 - `chatterbox_model` = `turbo` (keeps up in-game) | `standard` (emotion dial, too slow in-game)
 - `pace` = speaking speed on top of the built-in commentator pace (1.0 default, 0.9 calmer, 1.1 faster)
 - `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3

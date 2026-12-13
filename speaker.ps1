@@ -17,7 +17,7 @@ param(
     [double]$TimeoutSec = 6,
     [string]$Style = "",
     [string]$LogFile = "",
-    [string]$Engine = "kokoro",         # kokoro | piper | windows
+    [string]$Engine = "kokoro",         # qwen | chatterbox | kokoro | piper | windows
     [string]$PiperExe = "",
     [string]$PiperModel = "",
     [double]$LengthScale = 0.9,         # Piper: < 1 speaks faster
@@ -27,6 +27,7 @@ param(
     [double]$KokoroSpeed = 1.1,
     [int]$KokoroThreads = 4,
     [string]$ChatterboxDir = "",
+    [string]$QwenDir = "",
     [double]$Pace = 1.0,                  # extra speaking speed (Chatterbox and Kokoro)
     [string]$ChatterboxModel = "turbo",   # turbo (fast) or standard (emotion dial, too slow in-game)
     [double]$KeepUpMargin = 0.5          # seconds of slack before Chatterbox counts as too slow
@@ -121,6 +122,13 @@ function Start-Tts {
         $psi.FileName = $py
         $psi.Arguments = "-I `"$script_`" --model $ChatterboxModel --pace " + [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $Pace) + " --voices `"" + (Join-Path $ChatterboxDir "voices") + "`""
         $psi.WorkingDirectory = $ChatterboxDir
+    } elseif ($Engine -eq "qwen") {
+        $py = Join-Path $QwenDir "python\python.exe"
+        $script_ = Join-Path $QwenDir "qwen_engine.py"
+        if (-not ((Test-Path $py) -and (Test-Path $script_))) { Write-Log "Qwen not found in $QwenDir"; return $false }
+        $psi.FileName = $py
+        $psi.Arguments = "-I `"$script_`" --pace " + [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $Pace) + " --voices `"" + (Join-Path $QwenDir "voices") + "`""
+        $psi.WorkingDirectory = $QwenDir
     } elseif ($Engine -eq "piper") {
         if (-not ($PiperExe -and (Test-Path $PiperExe) -and $PiperModel -and (Test-Path $PiperModel))) { Write-Log "Piper not found"; return $false }
         $psi.FileName = $PiperExe
@@ -141,7 +149,7 @@ function Start-Tts {
         $script:ttsIn = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding $false))
         $script:ttsIn.AutoFlush = $true
         $script:tts = $p
-        if ($Engine -eq "kokoro" -or $Engine -eq "chatterbox") {
+        if ($Engine -ne "piper") {
             # wait for the model to load (Chatterbox takes a while on the first start)
             $task = $p.StandardOutput.ReadLineAsync()
             $first = if ($task.Wait(150000)) { $task.Result } else { "timeout" }
@@ -177,7 +185,7 @@ function Test-KeepingUp([string]$wav, [double]$genSecs) {
         while ($script:slowLines.Count -gt 3) { $script:slowLines.RemoveAt(0) }
         $slow = @($script:slowLines | Where-Object { $_ }).Count
         if ($slow -ge 2) {
-            Write-Log ("Chatterbox can't keep up during the game ({0:0.0}s for {1:0.0}s of speech) - switching to Kokoro" -f $genSecs, $audioSecs)
+            Write-Log ("$Engine can't keep up during the game ({0:0.0}s for {1:0.0}s of speech) - switching to Kokoro" -f $genSecs, $audioSecs)
             try { $script:ttsIn.Close(); if (-not $script:tts.WaitForExit(3000)) { $script:tts.Kill() } } catch { }
             $script:tts = $null
             $script:Engine = "kokoro"
@@ -211,7 +219,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             } else {
                 $out = $task.Result
                 if ($out -and $out -ne "ERROR" -and (Test-Path $wav)) {
-                    if ($Engine -eq "chatterbox") { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
+                    if ($Engine -eq "chatterbox" -or $Engine -eq "qwen") { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
                     return $wav
                 }
             }
@@ -267,6 +275,11 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
 
 if ($Engine -ne "windows") {
     $ok = Start-Tts
+    if (-not $ok -and $Engine -eq "qwen") {
+        Write-Log "Falling back to Chatterbox"
+        $Engine = "chatterbox"
+        $ok = Start-Tts
+    }
     if (-not $ok -and $Engine -eq "chatterbox") {
         Write-Log "Falling back to Kokoro"
         $Engine = "kokoro"
