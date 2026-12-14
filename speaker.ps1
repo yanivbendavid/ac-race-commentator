@@ -207,7 +207,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
         if ($Engine -eq "kokoro") {
             # pace by excitement; the pitch lift at playback also speeds it up, so allow for that
             $req["speed"] = $KokoroSpeed * $Pace * $MoodSpeed[$mood] / $MoodPitch[$mood]
-            $req["voice"] = if ($who -eq "colour") { $KokoroVoice2 } else { $KokoroVoice }
+            $req["voice"] = if ($who -eq "colour") { $KokoroVoice2 } elseif ($who -eq "engineer") { "am_michael" } else { $KokoroVoice }
         }
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -222,7 +222,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
                 $out = $task.Result
                 if ($out -and $out -ne "ERROR" -and (Test-Path $wav)) {
                     $audioSecs = ((Get-Item $wav).Length - 44) / 48000.0
-                    Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech ({2}, mood {3})" -f $sw.Elapsed.TotalSeconds, $audioSecs, $(if ($tone) { $tone } else { "-" }), $mood)
+                    Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech ({2}, mood {3}{4})" -f $sw.Elapsed.TotalSeconds, $audioSecs, $(if ($tone) { $tone } else { "-" }), $mood, $(if ($who -eq "engineer") { ", engineer" } else { "" }))
                     if ($SlowSwitch -and ($Engine -eq "chatterbox" -or $Engine -eq "qwen")) { Test-KeepingUp $wav $sw.Elapsed.TotalSeconds }
                     return $wav
                 }
@@ -267,6 +267,12 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
     } elseif ($Volume -lt 100) { [RcWav]::Scale($bytes, $info[0], $info[1], [Math]::Max(0, $Volume) / 100.0) }
     $bytesPerSec = [Math]::Max(1, $info[2] * $info[3] * ($info[4] / 8))
     $secs = $info[1] / $bytesPerSec
+    # Team radio cuts in over the commentator (like TV cutting to the radio), unless he is about to finish.
+    if ($who -eq "engineer" -and $script:lastWho -ne "engineer" -and $script:player -and
+        ($script:playEnd - [DateTime]::UtcNow).TotalSeconds -gt 1.2) {
+        try { $script:player.Stop() } catch { }
+        $script:playEnd = [DateTime]::UtcNow
+    }
     Wait-PlaybackEnd
     if ($who -ne $script:lastWho) { Start-Sleep -Milliseconds 180 }   # natural hand-over between voices
     $script:lastWho = $who

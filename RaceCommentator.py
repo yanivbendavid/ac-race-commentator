@@ -111,6 +111,8 @@ TONE_RULES = [
 
 def event_tone(text, key, mood, who):
     """calm | info | welcome | start | win | final | drama | lead | overtake | battle | react"""
+    if who == "engineer":
+        return {"eng_win": "win", "eng_final": "final"}.get(key, "")
     if who == "colour" or key == "react":
         return "react"
     low = text.lower()
@@ -215,6 +217,7 @@ class Config(object):
         self.kokoro_voice = "bm_george"
         self.kokoro_threads = 2
         self.slow_switch = False
+        self.engineer = True
         self.colour_voice = "bf_emma"
         self.chatterbox_model = "turbo"
         self.pace = 1.0
@@ -240,6 +243,7 @@ class Config(object):
             self.kokoro_voice = cp.get("voice", "kokoro_voice", fallback=self.kokoro_voice).strip() or self.kokoro_voice
             self.kokoro_threads = max(1, min(8, cp.getint("voice", "kokoro_threads", fallback=self.kokoro_threads)))
             self.slow_switch = cp.getboolean("voice", "slow_switch", fallback=self.slow_switch)
+            self.engineer = cp.getboolean("engineer", "enabled", fallback=self.engineer)
             self.colour_voice = cp.get("voice", "colour_voice", fallback=self.colour_voice).strip() or self.colour_voice
             self.pace = max(0.7, min(1.4, cp.getfloat("voice", "pace", fallback=self.pace)))
             self.chatterbox_model = cp.get("voice", "chatterbox_model", fallback=self.chatterbox_model).strip().lower() or "turbo"
@@ -621,7 +625,13 @@ class Commentator(object):
         self.tmap_key = None
         self.say_who = "lead"
         self.tick_acc = 0.0
+        self.engineer = None
         self.reset()
+        try:
+            import engineer
+            self.engineer = engineer.RaceEngineer(self)
+        except Exception as e:
+            log("race engineer not available: " + repr(e))
 
     # -- state ------------------------------------------------------------
     def reset(self):
@@ -667,6 +677,8 @@ class Commentator(object):
         self.recent_laps = []       # (time, car) of completed laps, for lap-time calls
         self.lap_called = {}        # car -> lap count whose time was already called
         self.last_wobble_call = -999.0
+        if self.engineer:
+            self.engineer.reset()
 
     # -- speech queue -------------------------------------------------------
     def pick(self, key, options):
@@ -680,7 +692,7 @@ class Commentator(object):
     def say(self, text, prio=20, ttl=10.0, key=None, speech=None, now=None, who=None, mood=None):
         now = time.time() if now is None else now
         who = who or self.say_who
-        if not self.cfg.two_voices:
+        if not self.cfg.two_voices and who == "colour":
             who = "lead"
         if mood is None:
             # how excited the delivery is: 0 calm, 1 normal, 2 excited, 3 huge
@@ -1082,6 +1094,11 @@ class Commentator(object):
             self.race_logic(now, order)
         else:
             self.timed_session_logic(now, order)
+        if self.engineer:
+            try:
+                self.engineer.update(now, order)
+            except Exception as e:
+                log("engineer error: " + repr(e))
 
     # =========================================================================
     # RACE
@@ -1786,6 +1803,8 @@ class Commentator(object):
         if not self.quiet_enough(now):
             return
         self.last_filler = now
+        if self.engineer and self.engineer.chat(now, order):
+            return              # the race engineer took this quiet moment
         opts = [("field", self.fill_field, 4), ("pair", self.fill_pair, 3),
                 ("laptime", self.fill_laptime, 3), ("trend", self.fill_trend, 3),
                 ("leaderloc", self.fill_leader_loc, 1.5)]
@@ -2227,6 +2246,8 @@ class Commentator(object):
         if not self.quiet_enough(now):
             return
         self.last_filler = now
+        if self.engineer and self.engineer.chat(now, self.order()):
+            return              # the race engineer took this quiet moment
         opts = [("flying", self.tf_flying, 5), ("sheet", self.tf_sheet, 3),
                 ("tlap", self.tf_lap, 2.5), ("ontrack", self.tf_ontrack, 1),
                 ("classic", self.tf_classic, 3)]
@@ -2461,6 +2482,7 @@ class Commentator(object):
 appWindow = None
 labels = []
 btn_voice = None
+btn_radio = None
 btn_chat = None
 cfg = None
 voice = None
@@ -2487,13 +2509,21 @@ def on_toggle_voice(*args):
         ac.setText(btn_voice, "Voice: ON" if voice.proc else "Voice: ERR")
 
 
+def on_radio(*args):
+    """Race engineer on team radio: on / off."""
+    cfg.engineer = not cfg.engineer
+    if not cfg.engineer and brain:
+        brain.queue = [l for l in brain.queue if l.who != "engineer"]
+    ac.setText(btn_radio, "Radio: ON" if cfg.engineer else "Radio: OFF")
+
+
 def on_chat(*args):
     cfg.chattiness = cfg.chattiness % 3 + 1
     ac.setText(btn_chat, "Chatty: {0}".format(cfg.chattiness))
 
 
 def acMain(ac_version):
-    global appWindow, labels, btn_voice, btn_chat, cfg, voice, brain
+    global appWindow, labels, btn_voice, btn_chat, btn_radio, cfg, voice, brain
     _game_thread[0] = threading.get_ident()
     enable_crash_trace()
     cfg = Config()
@@ -2515,6 +2545,10 @@ def acMain(ac_version):
     ac.setPosition(btn_voice, 330, 4)
     ac.setSize(btn_voice, 90, 20)
     ac.addOnClickedListener(btn_voice, on_toggle_voice)
+    btn_radio = ac.addButton(appWindow, "Radio: ON" if cfg.engineer else "Radio: OFF")
+    ac.setPosition(btn_radio, 235, 4)
+    ac.setSize(btn_radio, 90, 20)
+    ac.addOnClickedListener(btn_radio, on_radio)
     btn_chat = ac.addButton(appWindow, "Chatty: {0}".format(cfg.chattiness))
     ac.setPosition(btn_chat, 425, 4)
     ac.setSize(btn_chat, 85, 20)
@@ -2549,3 +2583,5 @@ def acShutdown():
         voice.stop()
     if brain:
         brain.session_info.close()
+        if brain.engineer:
+            brain.engineer.close()

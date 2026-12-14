@@ -11,6 +11,7 @@ $files = @{
     "README.md" = ""; "INSTALL.md" = ""; "Install-Voice.bat" = ""; "install_voice.ps1" = "";
     "qwen_engine.py" = "qwen"; "qwen\requirements.txt" = "qwen";
     "qwen\voices\commentator.wav" = "qwen\voices"; "qwen\voices\commentator.txt" = "qwen\voices";
+    "qwen\voices\engineer.wav" = "qwen\voices"; "qwen\voices\engineer.txt" = "qwen\voices"; "engineer.py" = "";
     "kokoro_engine.py" = "kokoro";
     "chatterbox_engine.py" = "chatterbox"; "chatterbox\voices\lead.wav" = "chatterbox\voices"
 }

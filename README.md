@@ -15,6 +15,10 @@ Manager.
   the AI racing line (`ai/fast_lane.ai`). For example: "Norris takes the lead into Remus!"
 - **Incidents**: spins, offs, contact between cars, cars stopped on track, rejoins and positions lost,
   yellow flags. Detected by comparing each car's speed with the expected racing speed at that point.
+- **Race engineer on team radio**: an American engineer talks to you about your own car - the
+  start, positions gained and lost, lap times, gaps ahead and behind and whether they are
+  shrinking, fuel, laps to go, spins, pit exit, the last lap and the finish - with a radio sound,
+  cutting in over the commentator like TV cutting to team radio. In-game **Radio** button to mute him.
 - Full driver names on first mention, then surnames.
 - A tone for every kind of event: a warm welcome, an explosive start, tense battles, thrilled
   overtakes, alarmed crashes and spins, an electric final lap and a jubilant win.
@@ -25,6 +29,7 @@ Manager.
 | File | What it is |
 |---|---|
 | `RaceCommentator.py` | The AC app (runs on AC's embedded Python 3.3). Reads telemetry, decides what to say. |
+| `engineer.py` | The race engineer: what he says to you on team radio, and when. |
 | `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
 | `qwen_engine.py` | Qwen3-TTS neural voice (default, most natural), runs on the GPU. Goes in `qwen/`. |
@@ -33,7 +38,8 @@ Manager.
 | `pace.py` | Speeds speech up to race-commentator pace without changing pitch, and trims dead air. Goes in `chatterbox/` and `qwen/`. |
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
-| `config.ini` | Settings: voice engine, detail level, chattiness, AI mode. |
+| `qwen/voices/engineer.wav` + `.txt` | The race engineer's voice (American), made with VoiceDesign the same way. |
+| `config.ini` | Settings: voice engine, detail level, chattiness, AI mode, race engineer. |
 | `install_voice.ps1`, `Install-Voice.bat` | One-click setup of the Qwen voice (Python, packages, model) inside the app folder. |
 | `qwen/requirements.txt` | The exact package versions the Qwen voice is tested with. |
 | `tools/build_release.ps1` | Builds the release zip. |

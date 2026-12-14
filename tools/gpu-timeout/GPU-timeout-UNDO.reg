@@ -1,0 +1,7 @@
+Windows Registry Editor Version 5.00
+
+; Race Commentator: undo GPU-timeout-APPLY.reg (back to Windows defaults). Restart Windows afterwards.
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"TdrDelay"=-
+"TdrDdiDelay"=-

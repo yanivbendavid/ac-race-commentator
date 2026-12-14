@@ -73,6 +73,7 @@ Edit `config.ini` in the app folder (then restart the session):
 | `engine = qwen` | The voice. `qwen` (natural, GPU), `kokoro`, `piper` or `windows` (built-in, robotic) |
 | `pace = 1.0` | Speaking speed: `0.9` calmer, `1.1` faster |
 | `chattiness = 3` | 1 = key moments only, 2 = normal, 3 = almost non-stop |
+| `[engineer] enabled = 1` | The race engineer on team radio (the in-game **Radio** button too) |
 | `detail = 3` | How much detail in calls (order rundowns, lap info) |
 | `[ai] enabled = 0` | Optional: Claude rewrites the lines (needs an Anthropic API key) |
 

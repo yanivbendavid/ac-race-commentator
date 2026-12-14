@@ -53,7 +53,27 @@ TONE = {
 }
 
 
-def style_for(tone, mood):
+# The race engineer on team radio: calm and concise, more urgent when it matters.
+ENGINEER_STYLE = [
+    "Calm, clear and concise, a race engineer talking to his driver over team radio.",
+    "Clear, focused and encouraging, a race engineer giving his driver information over team radio.",
+    "Urgent and focused, a quick, important team radio call to the driver.",
+    "Urgent and firm, a raised voice on team radio, this is important!",
+]
+ENGINEER_TONE = {
+    "win": ["Proud and happy, congratulating the driver over team radio.",
+            "Elated, cheering and shouting with joy over team radio, they won!"],
+    "final": ["Focused and encouraging, this is the last lap, bring it home.",
+              "Intense and encouraging, last lap, everything on the line!"],
+}
+
+
+def style_for(tone, mood, who="lead"):
+    if who == "engineer":
+        pair = ENGINEER_TONE.get(tone)
+        if pair:
+            return pair[1] if mood >= 3 else pair[0]
+        return ENGINEER_STYLE[max(0, min(3, mood))]
     pair = TONE.get(tone)
     if pair:
         return pair[1] if mood >= 3 else pair[0]
@@ -80,6 +100,37 @@ def lower_priority():
         k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL
     except Exception:
         pass
+
+
+def radio(audio, sr, seed=0):
+    """Team radio sound: telephone band, a little grit, hiss and squelch clicks."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    n = len(audio)
+    spec = np.fft.rfft(audio)
+    f = np.fft.rfftfreq(n, 1.0 / sr)
+    # smooth band-pass 300 Hz - 3.4 kHz with a presence lift around 1.8 kHz
+    band = 1.0 / (1.0 + (300.0 / np.maximum(f, 1.0)) ** 4) / (1.0 + (f / 3400.0) ** 8)
+    band *= 1.0 + 0.6 * np.exp(-((f - 1800.0) / 700.0) ** 2)
+    a = np.fft.irfft(spec * band, n).astype(np.float32)
+    a /= max(1e-6, float(np.abs(a).max()))
+    a = np.tanh(a * 2.2) / np.tanh(2.2)              # light compression and grit
+
+    def hiss(count, level):
+        h = rng.standard_normal(int(count)).astype(np.float32)
+        hs = np.fft.rfft(h)
+        hf = np.fft.rfftfreq(len(h), 1.0 / sr)
+        h = np.fft.irfft(hs / (1.0 + (300.0 / np.maximum(hf, 1.0)) ** 2) / (1.0 + (hf / 3400.0) ** 4), len(h))
+        return (h / max(1e-6, float(np.abs(h).max())) * level).astype(np.float32)
+
+    def click(level):
+        k = int(sr * 0.035)
+        return hiss(k, level) * np.linspace(1.0, 0.0, k, dtype=np.float32)
+
+    a = a * 0.85 + hiss(len(a), 0.025)
+    pre = np.concatenate([click(0.5), hiss(int(sr * 0.10), 0.05)])
+    post = np.concatenate([hiss(int(sr * 0.12), 0.05), click(0.45)])
+    return np.concatenate([pre, a, post]).astype(np.float32)
 
 
 def write_wav(path, audio, sample_rate):
@@ -127,22 +178,36 @@ def main():
     from faster_qwen3_tts import FasterQwen3TTS
 
     model = FasterQwen3TTS.from_pretrained(find_model(here, args.model), device="cuda")
-    ref_audio = os.path.join(args.voices, "commentator.wav")
-    with open(os.path.join(args.voices, "commentator.txt"), encoding="utf-8") as f:
-        ref_text = f.read().strip()
+    # Voices: the commentator, and the race engineer if his clip is there.
+    voices = {}
+    for who in ("commentator", "engineer"):
+        wav = os.path.join(args.voices, who + ".wav")
+        txt = os.path.join(args.voices, who + ".txt")
+        if os.path.isfile(wav) and os.path.isfile(txt):
+            with open(txt, encoding="utf-8") as f:
+                voices[who] = (wav, f.read().strip())
+    counter = [0]
 
-    def speak(text, mood, tone=""):
+    def speak(text, mood, tone="", who="lead"):
         mood = max(0, min(3, mood))
+        role = "engineer" if who == "engineer" and "engineer" in voices else "commentator"
+        ref_audio, ref_text = voices[role]
         wavs, sr = model.generate_voice_clone(
             text=text, language="English", ref_audio=ref_audio, ref_text=ref_text,
-            instruct=style_for(tone, mood), xvec_only=(args.clone == "xvec"))
+            instruct=style_for(tone, mood, "engineer" if role == "engineer" else "lead"),
+            xvec_only=(args.clone == "xvec"))
         audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
         audio = pace.tighten(audio, sr)
-        if abs(args.pace - 1.0) > 0.01:
+        if abs(args.pace - 1.0) > 0.01 and role != "engineer":
             audio = pace.wsola(audio, max(0.7, min(1.4, args.pace)), sr)
+        if role == "engineer":
+            counter[0] += 1
+            audio = radio(audio, sr, counter[0])
         return audio, sr
 
-    speak("Ready to go.", 1)                      # warm-up (prepares the voice)
+    speak("Ready to go.", 1)                      # warm-up (prepares the voices)
+    if "engineer" in voices:
+        speak("Radio check.", 1, who="engineer")
     proto.write("READY\n")
     proto.flush()
 
@@ -157,7 +222,8 @@ def main():
             text = (req.get("text") or "").strip()
             out = req.get("output_file") or ""
             if text and out:
-                audio, sr = speak(text, int(req.get("mood", 1)), req.get("tone") or "")
+                audio, sr = speak(text, int(req.get("mood", 1)), req.get("tone") or "",
+                                  req.get("who") or "lead")
                 write_wav(out, audio, sr)
         except Exception as e:
             sys.stderr.write("qwen error: %r\n" % (e,))

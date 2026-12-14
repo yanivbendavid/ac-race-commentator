@@ -1,0 +1,10 @@
+Windows Registry Editor Version 5.00
+
+; Race Commentator: give the graphics card more time before Windows resets it (TDR).
+; Stops the game being killed when the voice (Qwen on the GPU) and VR compete hard.
+; Default is 2 seconds; this sets 8 (and 20 for driver calls). Restart Windows afterwards.
+; Undo: GPU-timeout-UNDO.reg
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"TdrDelay"=dword:00000008
+"TdrDdiDelay"=dword:00000014
