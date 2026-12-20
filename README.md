@@ -5,8 +5,8 @@ races and qualifying out loud, live, from the game's telemetry, with a natural h
 (Qwen3-TTS) that runs on your own NVIDIA graphics card.
 
 **Install: download the zip from the [latest release](../../releases/latest) and follow
-[INSTALL.md](INSTALL.md)** - extract, double-click `Install-Voice.bat`, tick the app in Content
-Manager.
+[INSTALL.md](INSTALL.md)** - extract, double-click
+`Install.bat`, race.
 
 - Talks almost non-stop like a TV commentator: names across the whole field, lap times, gaps
   growing and shrinking, live "up on the best" calls on qualifying laps, slides and lock-ups.
@@ -19,6 +19,15 @@ Manager.
   start, positions gained and lost, lap times, gaps ahead and behind and whether they are
   shrinking, fuel, laps to go, spins, pit exit, the last lap and the finish - with a radio sound,
   cutting in over the commentator like TV cutting to team radio. In-game **Radio** button to mute him.
+  He also calls blue flags (naming the car lapping you), a car stopped or spun on the track ahead
+  ("Yellow flag at Turn 5, Norris has stopped"), track limits, penalties, damage after contact
+  (light, some or heavy, and where), "push now" when the car ahead is struggling, "defend" when the
+  one behind is quicker, and "box this lap" when the fuel won't last. While you wait in the pits in
+  practice and qualifying: your position, the time to beat, time left, traffic and fuel.
+- **Thousands of different lines**: about 3,900, and recent ones are avoided, so it rarely repeats itself.
+- **Lines start almost at once**: the Qwen voice plays a line while it is still making the rest
+  of it. With a free graphics card the first words come about 0.2 s after the event; in VR, when
+  the card is busy, the engine waits just long enough that the line never stops mid-sentence.
 - Full driver names on first mention, then surnames.
 - A tone for every kind of event: a warm welcome, an explosive start, tense battles, thrilled
   overtakes, alarmed crashes and spins, an electric final lap and a jubilant win.
@@ -30,6 +39,7 @@ Manager.
 |---|---|
 | `RaceCommentator.py` | The AC app (runs on AC's embedded Python 3.3). Reads telemetry, decides what to say. |
 | `engineer.py` | The race engineer: what he says to you on team radio, and when. |
+| `phrases.py` | Extra ways to say things, for the commentator and the engineer: about 1,500 whole lines, plus openings and endings that combine into about 1,900 more. Add your own here. |
 | `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
 | `qwen_engine.py` | Qwen3-TTS neural voice (default, most natural), runs on the GPU. Goes in `qwen/`. |
@@ -40,6 +50,7 @@ Manager.
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `qwen/voices/engineer.wav` + `.txt` | The race engineer's voice (American), made with VoiceDesign the same way. |
 | `config.ini` | Settings: voice engine, detail level, chattiness, AI mode, race engineer. |
+| `install.ps1`, `Install.bat` | One-click installer and updater: finds the game, copies the app, turns it on, sets up the voice. |
 | `install_voice.ps1`, `Install-Voice.bat` | One-click setup of the Qwen voice (Python, packages, model) inside the app folder. |
 | `qwen/requirements.txt` | The exact package versions the Qwen voice is tested with. |
 | `tools/build_release.ps1` | Builds the release zip. |

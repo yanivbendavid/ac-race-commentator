@@ -11,35 +11,35 @@ your own PC. Free and offline once installed.
 - About **10 GB** of free disk space on the drive where Assetto Corsa is installed
 - An internet connection for the one-time setup (about 5.5 GB to download)
 
-## Install in 4 steps
+## Install
 
 1. **Download** `RaceCommentator-vX.Y.Z.zip` from the
    [latest release](../../releases/latest) (Assets section).
+2. **Extract** it anywhere, for example on the desktop (right-click > Extract All).
+3. Close Assetto Corsa, open the extracted `RaceCommentator` folder and **double-click
+   `Install.bat`**.
 
-2. **Extract** it into Assetto Corsa's Python apps folder, so you end up with:
-   ```
-   ...\steamapps\common\assettocorsa\apps\python\RaceCommentator\RaceCommentator.py
-   ```
-   (To find the folder: Steam > right-click Assetto Corsa > Manage > Browse local files,
-   then open `apps\python`.)
+That's all. The installer finds Assetto Corsa, copies the app into it, turns it on, and sets up the
+voice inside the app folder: a private copy of Python, the voice packages, and the voice model.
+It takes 10-30 minutes depending on your connection. If anything is interrupted, just run it again:
+finished steps are skipped. Windows may ask whether to run it - choose "More info > Run anyway"
+(it is a plain script; open `install.ps1` and `install_voice.ps1` in Notepad to read it).
 
-3. **Double-click `Install-Voice.bat`** in that `RaceCommentator` folder.
-   It sets up the voice inside the app folder only (nothing else on your PC is changed):
-   a private copy of Python, the voice packages, and the voice model.
-   It takes 10-30 minutes depending on your connection. If anything is interrupted, just run it
-   again: finished steps are skipped. Windows may ask whether to run it - choose "More info >
-   Run anyway" (it is a plain script; open `install_voice.ps1` in Notepad to read it).
+**Updating** works the same way: run `Install.bat` from the new zip. Your `config.ini` and voices
+are kept, and the voice isn't downloaded again.
 
-4. **Turn the app on**: tick **RaceCommentator** in the list of Python apps - in Content Manager
-   under *Settings > Assetto Corsa > Python apps*, or in the original Assetto Corsa launcher under
-   *Options > General > UI Modules*. Or add this to `Documents\Assetto Corsa\cfg\python.ini`:
-   ```
-   [RACECOMMENTATOR]
-   ACTIVE=1
-   ```
+### By hand
 
-Start a race or qualifying session. The voice needs about 15-20 seconds to load, then the
-commentary starts. In the game you can open the app window from the apps bar on the right side
+1. Extract the zip into `...\steamapps\common\assettocorsa\apps\python\`, so you end up with
+   `...\apps\python\RaceCommentator\RaceCommentator.py`.
+2. Double-click `Install-Voice.bat` in that folder.
+3. Tick **RaceCommentator** in the list of Python apps - in Content Manager under *Settings >
+   Assetto Corsa > Python apps*, or in the original launcher under *Options > General > UI Modules*.
+
+## First session
+
+Start a race or qualifying session. The voice needs about 15-50 seconds to load (longer
+in VR), then the commentary starts. In the game you can open the app window from the apps bar on the right side
 of the screen: it shows the lines as they are spoken and has buttons for the voice and
 **Chatty** (1 = key moments only, 2 = normal, 3 = almost non-stop, the default).
 
@@ -62,7 +62,7 @@ If you prefer to download it yourself (another PC, a download manager, a slow co
    ```
    so that `...\Qwen3-TTS-12Hz-0.6B-Base\config.json` and
    `...\Qwen3-TTS-12Hz-0.6B-Base\speech_tokenizer\model.safetensors` exist.
-4. Run `Install-Voice.bat` - it sees the model is already there and only sets up the rest.
+4. Run `Install-Voice.bat` in the app folder - it sees the model is already there and only sets up the rest.
 
 ## Settings
 
@@ -83,7 +83,7 @@ recording of the voice you want and put the exact words spoken in it in `comment
 ## If something goes wrong
 
 - **No voice, only text in the app window**: open `voice_log.txt` in the app folder; it says what
-  happened (for example "Qwen not found" means step 3 did not finish - run `Install-Voice.bat` again).
+  happened (for example "Qwen not found" means the voice setup did not finish - run `Install-Voice.bat` again).
 - **The voice switched to a different (Kokoro or Windows) voice during a race**: the graphics card
   was too busy to keep up with the game. Lower the Chatty level with the in-game button, or
   lower some graphics settings.

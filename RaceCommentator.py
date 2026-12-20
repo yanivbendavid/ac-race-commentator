@@ -27,6 +27,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 AC_ROOT = os.path.abspath(os.path.join(APP_DIR, "..", "..", ".."))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+import phrases   # noqa: E402  (more ways to say things)
 import trackmap  # noqa: E402  (lives next to this file)
 LOG_FILE = os.path.join(APP_DIR, "commentary_log.txt")
 SPEAKER_PS1 = os.path.join(APP_DIR, "speaker.ps1")
@@ -352,6 +353,7 @@ class Voice(object):
         self.restarts = 0
         self.ready = False
         self.started_at = 0.0
+        self.ready_at = 0.0         # when the voice model finished loading
         self.updates = []           # (sequence number, text actually spoken)
         if cfg.voice_enabled:
             self.start()
@@ -400,6 +402,7 @@ class Voice(object):
                 self.proc = proc
                 self.ready = False
                 self.started_at = time.time()
+                self.ready_at = 0.0
                 self.sent = 0
                 self.done = 0
                 self.updates = []
@@ -439,11 +442,15 @@ class Voice(object):
                     parts = raw.split("\t", 1)
                     done = int(parts[0].strip() or 0)
                     with self.lock:
-                        self.ready = True
+                        if not self.ready:
+                            self.ready = True
+                            self.ready_at = now
                         if done > self.done and len(parts) > 1 and parts[1].strip():
                             self.updates.append((done, parts[1].strip()))
                         if done > self.done:
                             self.done = done
+                            if done >= 10:
+                                self.restarts = 0       # working well: allow restarts again
                 except Exception:
                     pass
                 if proc.poll() is not None:
@@ -500,9 +507,11 @@ class Voice(object):
             # still loading its voice model (Chatterbox can take a minute on first start)
             if now - self.started_at < 170:
                 return True
-        # Watchdog: the helper hasn't started the last line for far too long.
-        limit = self.est_end - self.last_send + 30.0 + (self.cfg.ai_timeout if self.cfg.ai_enabled else 0.0)
-        if now - self.last_send > limit:
+        # Watchdog: the helper hasn't started the last line for far too long. Time spent
+        # loading the voice doesn't count: in VR that alone can take 50 seconds.
+        # The 100 s leave the helper time to reload a stuck voice engine by itself.
+        limit = self.est_end - self.last_send + 100.0 + (self.cfg.ai_timeout if self.cfg.ai_enabled else 0.0)
+        if now - max(self.last_send, self.ready_at) > limit:
             log("speaker not responding - restarting it")
             self.stop()
             self.restarts += 1
@@ -630,6 +639,7 @@ class Commentator(object):
         try:
             import engineer
             self.engineer = engineer.RaceEngineer(self)
+            self.engineer.log = log
         except Exception as e:
             log("race engineer not available: " + repr(e))
 
@@ -682,12 +692,25 @@ class Commentator(object):
 
     # -- speech queue -------------------------------------------------------
     def pick(self, key, options):
-        """Random template, avoiding the one used last time for this key."""
-        last = self.last_templates.get(key)
-        choices = [o for o in options if o != last] or options
+        """Random template (these and the group's extras in phrases.py), avoiding the
+        ones used recently for this key."""
+        parts = phrases.MIX.get(key)
+        if parts and random.random() < 0.5:         # an opening and an ending, joined here
+            return "".join([self.fresh((key, i), p) for i, p in enumerate(parts)])
+        return self.fresh(key, list(options) + [o for o in phrases.EXTRA.get(key, []) if o == "" or o not in options])
+
+    def fresh(self, key, options):
+        """One of the options, avoiding the ones used recently for this key."""
+        recent = self.last_templates.setdefault(key, [])
+        choices = [o for o in options if o not in recent] or options
         t = random.choice(choices)
-        self.last_templates[key] = t
+        recent.append(t)
+        del recent[:max(0, len(recent) - len(options) * 2 // 3)]    # two thirds must pass before a repeat
         return t
+
+    def alt(self, text):
+        """One of the versions of a line that is written once in the code (phrases.ALT)."""
+        return self.pick("=" + text, [text] + phrases.ALT.get(text, []))
 
     def say(self, text, prio=20, ttl=10.0, key=None, speech=None, now=None, who=None, mood=None):
         now = time.time() if now is None else now
@@ -1043,6 +1066,7 @@ class Commentator(object):
                  "That's a stunner. {B} will have to dig deep to answer that.",
                  "Everything came together on that lap for {A}."],
     }
+    REACTIONS = phrases.merge_reactions(REACTIONS)
     CHANCE = {"lead": 1.0, "pass": 0.45, "contact": 0.9, "off": 0.7, "stopped": 0.7,
               "multi": 1.0, "win": 1.0, "pole": 0.7, "battle": 0.35}
 
@@ -1167,7 +1191,7 @@ class Commentator(object):
             return
         p = order.index(f.idx)
         disp, spoken = fmt_laptime(f.last)
-        pb = " That's a personal best." if f.best > 0 and f.last <= f.best and f.lap >= 2 else ""
+        pb = self.alt(" That's a personal best.") if f.best > 0 and f.last <= f.best and f.lap >= 2 else ""
         parts = []
         if p > 0:
             g = self.gap_seconds(order[p - 1], f.idx)
@@ -1178,7 +1202,7 @@ class Commentator(object):
             if g < 30:
                 parts.append("{0} ahead of {1}".format(fmt_gap(g), self.nm(order[p + 1])))
         gaps = (", " + ", and ".join(parts)) if parts else ""
-        t = "{F}, a {T} that lap.{PB} Running {P}{GAPS}."
+        t = self.alt("{F}, a {T} that lap.{PB} Running {P}{GAPS}.")
         self.say(t.format(F=f.short, T=disp, PB=pb, P=ordinal(p), GAPS=gaps), 32, 15,
                  key="focuslap", speech=t.format(F=f.short, T=spoken, PB=pb, P=ordinal(p), GAPS=gaps), now=now)
 
@@ -1192,10 +1216,10 @@ class Commentator(object):
         ])
         self.say(t.format(track=self.track_name, n=n, pole=pole, laps=laps), 95, 30, now=now)
         if n > 1:
-            self.say("Alongside on the front row, {0}.".format(self.nm(order[1])), 90, 30, now=now)
+            self.say(self.alt("Alongside on the front row, {0}.").format(self.nm(order[1])), 90, 30, now=now)
         if self.focused in self.cars and self.focused not in order[:2]:
             fp = order.index(self.focused) if self.focused in order else 0
-            self.say("{0} lines up in {1}.".format(self.nm(self.focused), ordinal(fp)), 85, 30, now=now)
+            self.say(self.alt("{0} lines up in {1}.").format(self.nm(self.focused), ordinal(fp)), 85, 30, now=now)
         if self.cfg.detail >= 3 and n > 2:
             self.grid_rundown(now, order)
 
@@ -1211,7 +1235,7 @@ class Commentator(object):
             chunk = names[start:start + 5]
             end = start + len(chunk) - 1
             span = ordinal(start) if len(chunk) == 1 else "{0} to {1}".format(ordinal(start), ordinal(end))
-            self.say("Then {0}, {1}.".format(join_names(chunk), span), prio - 1, ttl,
+            self.say(self.alt("Then {0}, {1}.").format(join_names(chunk), span), prio - 1, ttl,
                      key=(key, start), now=now)
 
     def grid_rundown(self, now, order):
@@ -1232,7 +1256,7 @@ class Commentator(object):
         leader = self.cars[order[0]]
         lap = leader.lap + 1
         laps = (" of {0}".format(self.total_laps) if self.total_laps else "")
-        self.say("Welcome to {0}, we join the action on lap {1}{2}. {3} leads the way.".format(
+        self.say(self.alt("Welcome to {0}, we join the action on lap {1}{2}. {3} leads the way.").format(
             self.track_name, lap, laps, leader.short), 60, 20, now=now)
 
     def seed_bests(self):
@@ -1565,7 +1589,7 @@ class Commentator(object):
         if now - self.last_yellow > 60:
             self.last_yellow = now
             where = (" " + loc) if loc else ""
-            self.say("Yellow flags out{0}.".format(where), 40, 8, key="yellow", now=now)
+            self.say(self.alt("Yellow flags out{0}.").format(where), 40, 8, key="yellow", now=now)
 
     def call_rejoin(self, c, now, race):
         if not race or now - c.last_inc_call > 40:
@@ -1612,24 +1636,24 @@ class Commentator(object):
             self.react("win", 100, A=leader.surname or leader.name, chance=1.0)
             return
         if total and total - leader.lap == 1:
-            t = "Final lap! {A} leads".format(A=A)
+            t = self.alt("Final lap! {A} leads").format(A=A)
             if second is not None:
                 t += ", {0} clear of {1}.".format(gap, self.nm(second))
             self.say(t, 85, 15, key="lap", now=now)
             return
         every = {1: 0, 2: 5, 3: 2}[self.cfg.detail]
         if every and leader.lap % every == 0 and len(order) > 2:
-            self.order_rundown(order, "The order after lap {0}:".format(leader.lap), 26, 45, "order", now)
+            self.order_rundown(order, self.alt("The order after lap {0}:").format(leader.lap), 26, 45, "order", now)
         interval = {1: 5, 2: 3, 3: 2}[self.cfg.chattiness]
         if total and leader.lap == total // 2 and total >= 6:
-            self.say("We're at half distance. {0} leads{1}.".format(
+            self.say(self.alt("We're at half distance. {0} leads{1}.").format(
                 A, (" by " + gap) if second is not None else ""), 40, 15, key="lap", now=now)
         elif total and total - leader.lap <= 5:
-            self.say("{0} laps to go. {1} leads.".format(total - leader.lap, A), 35, 12, key="lap", now=now)
+            self.say(self.alt("{0} laps to go. {1} leads.").format(total - leader.lap, A), 35, 12, key="lap", now=now)
         elif leader.lap % interval == 0 and second is not None:
             lapword = ("Lap {0} of {1}".format(leader.lap + 1, total) if total
                        else "Lap {0}".format(leader.lap + 1))
-            self.say("{0}. {1} leads {2} by {3}.".format(lapword, A, self.nm(second), gap),
+            self.say(self.alt("{0}. {1} leads {2} by {3}.").format(lapword, A, self.nm(second), gap),
                      30, 12, key="lap", now=now)
 
     def check_finishers(self, now, order):
@@ -1642,14 +1666,14 @@ class Commentator(object):
             self.finish_count += 1
             n = self.finish_count
             if n == 2:
-                self.say("{0} crosses the line in second.".format(c.short), 90, 15, now=now)
+                self.say(self.alt("{0} crosses the line in second.").format(c.short), 90, 15, now=now)
             elif n == 3:
-                self.say("And {0} completes the podium in third.".format(c.short), 88, 15, now=now)
+                self.say(self.alt("And {0} completes the podium in third.").format(c.short), 88, 15, now=now)
             elif idx == self.focused:
-                self.say("{0} takes the flag in {1}{2}.".format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
+                self.say(self.alt("{0} takes the flag in {1}{2}.").format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
                          85, 30, now=now)
             elif self.cfg.detail >= 3:
-                self.say("{0} home in {1}{2}.".format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
+                self.say(self.alt("{0} home in {1}{2}.").format(c.short, ordinal(n - 1), self.places_note(c, n - 1)),
                          60, 40, now=now)
 
     def places_note(self, c, pos):
@@ -1892,7 +1916,7 @@ class Commentator(object):
         if c.last == c.best:
             extra = self.pick("flt_pb", [" A personal best.", " That's the best lap so far for {N}."])
         elif c.best > 0 and c.last - c.best < 3000:
-            extra = " {D} off the best.".format(D=fmt_gap((c.last - c.best) / 1000.0, fine=True))
+            extra = self.alt(" {D} off the best.").format(D=fmt_gap((c.last - c.best) / 1000.0, fine=True))
         t = self.pick("flt", [
             "{N}, a {T} on that last lap, running {P}.",
             "A {T} for {N} there, in {P}.",
@@ -1971,7 +1995,7 @@ class Commentator(object):
                 best = (g, i, a, b)
         if best and best[0] < 3:
             g, i, a, b = best
-            self.say("Closest fight on track right now is for {0}: {1} and {2}, separated by {3}.".format(
+            self.say(self.alt("Closest fight on track right now is for {0}: {1} and {2}, separated by {3}.").format(
                 ordinal(i), self.nm(a), self.nm(b), fmt_gap(g)), 10, 5, now=now)
 
     def fill_focus(self, now, order):
@@ -1982,12 +2006,12 @@ class Commentator(object):
         F = self.nm(f)
         if p == 0 and len(order) > 1:
             g = self.gap_seconds(f, order[1])
-            self.say("{0} out in front, {1} clear of {2}.".format(F, fmt_gap(g), self.nm(order[1])), 12, 5, now=now)
+            self.say(self.alt("{0} out in front, {1} clear of {2}.").format(F, fmt_gap(g), self.nm(order[1])), 12, 5, now=now)
         elif p > 0:
             ahead = order[p - 1]
             g = self.gap_seconds(ahead, f)
             if g > 60:
-                self.say("{0} currently running in {1}.".format(F, ordinal(p)), 12, 5, now=now)
+                self.say(self.alt("{0} currently running in {1}.").format(F, ordinal(p)), 12, 5, now=now)
             else:
                 t = self.pick("fl_focus", [
                     "{F} running in {P}, {G} behind {A}.",
@@ -1997,13 +2021,13 @@ class Commentator(object):
 
     def fill_speed(self, now, order):
         v, idx = self.top_speed
-        self.say("Top speed of the race so far belongs to {0}, {1} kilometres per hour.".format(
+        self.say(self.alt("Top speed of the race so far belongs to {0}, {1} kilometres per hour.").format(
             self.nm(idx), int(v)), 8, 5, now=now)
 
     def fill_laps(self, now, order):
         left = self.total_laps - self.cars[order[0]].lap
         if left > 1:
-            self.say("{0} laps remaining here at {1}.".format(left, self.track_name), 8, 5, now=now)
+            self.say(self.alt("{0} laps remaining here at {1}.").format(left, self.track_name), 8, 5, now=now)
 
     # =========================================================================
     # PRACTICE / QUALIFYING
@@ -2063,7 +2087,7 @@ class Commentator(object):
             if tl <= mark and mark not in self.time_calls and self.session_len > mark + 30:
                 self.time_calls.add(mark)
                 if tl > mark - 20:                       # don't announce stale marks
-                    self.say(text, 55 if mark <= 120 else 35, 10, key="time", now=now)
+                    self.say(self.alt(text), 55 if mark <= 120 else 35, 10, key="time", now=now)
 
     def check_pit_traffic(self, now):
         for c in self.cars.values():
@@ -2097,7 +2121,7 @@ class Commentator(object):
                 pos = [x.idx for x in ranking].index(c.idx) if c.best > 0 else -1
                 if 0 <= pos < 3:
                     self.last_out_call = now
-                    self.say("{0}, currently {1}, is heading back out for another go.".format(
+                    self.say(self.alt("{0}, currently {1}, is heading back out for another go.").format(
                         c.short, ordinal(pos)), 25, 10, key=("pit", c.idx), now=now)
 
     def check_timed_laps(self, now):
@@ -2215,7 +2239,7 @@ class Commentator(object):
         if len(ranking) < 3:
             return
         idxs = [c.idx for c in ranking]
-        word = "Provisional pole:" if self.session == SESSION_QUALIFY else "On the timesheet,"
+        word = "Provisional pole:" if self.session == SESSION_QUALIFY else self.alt("On the timesheet,")
         # final classification once the flag is out and things settle
         if self.time_left == 0 and self.session_len > 0:
             if self.final_done:
@@ -2224,12 +2248,12 @@ class Commentator(object):
                 self.flag_at = now
             elif now - self.flag_at > 75:
                 self.final_done = True
-                opener = ("That's the end of qualifying! Pole position goes to" if self.session == SESSION_QUALIFY
-                          else "That's the end of the session. Fastest of all,")
+                opener = (self.alt("That's the end of qualifying! Pole position goes to") if self.session == SESSION_QUALIFY
+                          else self.alt("That's the end of the session. Fastest of all,"))
                 self.say("{0} {1}, with a {2}.".format(opener, ranking[0].short, fmt_laptime(ranking[0].best)[0]),
                          90, 60, key="final", speech="{0} {1}, with a {2}.".format(
                              opener, ranking[0].short, fmt_laptime(ranking[0].best)[1]), now=now)
-                self.order_rundown(idxs, "The final order:", 70, 90, "final_order", now)
+                self.order_rundown(idxs, self.alt("The final order:"), 70, 90, "final_order", now)
             return
         if self.cfg.detail >= 3 and now - self.last_rundown > 150 and now - self.race_start_t > 120:
             self.last_rundown = now
@@ -2302,9 +2326,9 @@ class Commentator(object):
         t = "{0}.".format(", and ".join(bits))
         if names:
             key = random.choice(names)
-            t += " " + random.choice(["{0} is the one where you can make or lose a lap.",
-                                      "Watch {0}, plenty of time to be found there.",
-                                      "Get {0} right and the lap time comes."]).format(key)
+            t += " " + random.choice([self.alt("{0} is the one where you can make or lose a lap."),
+                                      self.alt("Watch {0}, plenty of time to be found there."),
+                                      self.alt("Get {0} right and the lap time comes.")]).format(key)
         self.say(t[:1].upper() + t[1:], 8, 8, now=now)
 
     def tf_flying(self, now, focus_only=False):
@@ -2407,13 +2431,13 @@ class Commentator(object):
             return
         self.pair_called["ontrack"] = now
         if box == 0:
-            t = "Everyone is out on track now, all {0} cars.".format(len(on))
+            t = self.alt("Everyone is out on track now, all {0} cars.").format(len(on))
         elif len(on) == 1:
-            t = "Just one car out on track at the moment, {0}.".format(on[0].short)
+            t = self.alt("Just one car out on track at the moment, {0}.").format(on[0].short)
         else:
             t = random.choice([
-                "{0} cars out on track right now, {1} still in the pits.",
-                "Busy out there, {0} cars circulating, {1} sitting in the garage.",
+                self.alt("{0} cars out on track right now, {1} still in the pits."),
+                self.alt("Busy out there, {0} cars circulating, {1} sitting in the garage."),
             ]).format(len(on), box)
         self.say(t, 8, 6, now=now)
 
@@ -2446,8 +2470,8 @@ class Commentator(object):
             self.say_t(t, a.best, 12, 6, now=now, A=a.short, B=b.short, C=c.short, TOP=self.top_word)
         elif o == "spread":
             g = (ranking[2].best - ranking[0].best) / 1000.0
-            self.say("Just {0} covering the top three, it's very tight.".format(fmt_gap(g, fine=True))
-                     if g < 0.5 else "{0} between first and third, {1} has a decent margin.".format(
+            self.say(self.alt("Just {0} covering the top three, it's very tight.").format(fmt_gap(g, fine=True))
+                     if g < 0.5 else self.alt("{0} between first and third, {1} has a decent margin.").format(
                          fmt_gap(g), ranking[0].short), 10, 6, now=now)
         elif o == "focus":
             f = self.cars[self.focused]
@@ -2456,9 +2480,9 @@ class Commentator(object):
                 if now - self.pair_called.get("notime_f", -999) < 60:
                     return
                 self.pair_called["notime_f"] = now
-                self.say("{0} still to set a time.".format(f.short), 12, 6, now=now)
+                self.say(self.alt("{0} still to set a time.").format(f.short), 12, 6, now=now)
             elif idxs and idxs[0] == f.idx:
-                self.say("{0} sitting on {1} at the moment.".format(f.short, self.top_word), 12, 6, now=now)
+                self.say(self.alt("{0} sitting on {1} at the moment.").format(f.short, self.top_word), 12, 6, now=now)
             else:
                 p = idxs.index(f.idx)
                 g = fmt_gap((f.best - ranking[0].best) / 1000.0, fine=True)
@@ -2470,10 +2494,10 @@ class Commentator(object):
         elif o == "time":
             self.pair_called["clock"] = now
             m = int(self.time_left // 60)
-            self.say("{0} minutes left on the clock.".format(m) if m > 1 else "About a minute to go.",
+            self.say(self.alt("{0} minutes left on the clock.").format(m) if m > 1 else self.alt("About a minute to go."),
                      8, 6, now=now)
         elif o == "notime":
-            self.say("{0} drivers still without a lap time.".format(notime), 8, 6, now=now)
+            self.say(self.alt("{0} drivers still without a lap time.").format(notime), 8, 6, now=now)
 
 
 # ---------------------------------------------------------------------------

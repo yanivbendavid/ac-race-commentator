@@ -21,6 +21,8 @@ $PyDir = Join-Path $Qwen "python"
 $Py = Join-Path $PyDir "python.exe"
 $ModelName = "Qwen3-TTS-12Hz-0.6B-Base"
 $ModelDir = Join-Path $Qwen ("models\" + $ModelName)
+$HfDir = Join-Path $Qwen ("hf\hub\models--Qwen--" + $ModelName + "\snapshots")    # where older setups keep the model
+$HaveModel = (Test-Path (Join-Path $ModelDir "config.json")) -or (Test-Path (Join-Path $HfDir "*\model.safetensors"))
 $PyVersion = "3.12.10"
 
 function Step([string]$n, [string]$msg) { Write-Host ""; Write-Host "[$n/4] $msg" -ForegroundColor Cyan }
@@ -46,7 +48,7 @@ if ($gpu) { Ok "NVIDIA graphics card: $gpu" }
 else { Write-Host "      WARNING: no NVIDIA graphics card found. The Qwen voice needs one (it then falls back to the Windows voice)." -ForegroundColor Yellow }
 $drive = (Get-Item $App).PSDrive
 $freeGB = [Math]::Round($drive.Free / 1GB, 1)
-$needGB = if ($SkipModel -or (Test-Path (Join-Path $ModelDir "config.json"))) { 7 } else { 10 }
+$needGB = if (Test-Path $Py) { 1 } elseif ($SkipModel -or $HaveModel) { 7 } else { 10 }
 if ($freeGB -lt $needGB) { Fail "only $freeGB GB free on $($drive.Name):, about $needGB GB is needed." }
 Ok "$freeGB GB free on $($drive.Name):"
 
@@ -82,8 +84,8 @@ Ok "installed"
 
 # ---------------------------------------------------------------- 4. model
 Step 4 "Voice model $ModelName (about 2.3 GB)"
-if (Test-Path (Join-Path $ModelDir "config.json")) {
-    Ok "already in qwen\models\$ModelName"
+if ($HaveModel) {
+    Ok "already there"
 } elseif ($SkipModel) {
     Write-Host "      skipped. Put the model files in:  $ModelDir" -ForegroundColor Yellow
     Write-Host "      (see INSTALL.md, 'Downloading the model yourself')" -ForegroundColor Yellow
@@ -103,5 +105,5 @@ if (Test-Path $cfg) {
 }
 Write-Host ""
 Write-Host "Done! The Qwen voice is installed." -ForegroundColor Green
-Write-Host "Next: tick 'RaceCommentator' in the Python apps list (Content Manager: Settings > Assetto Corsa > Python apps) and start a session."
-Write-Host "The first line comes about 15-20 seconds after the session starts, while the voice loads."
+Write-Host "Next: start a session. (App not showing? Tick 'RaceCommentator' in Content Manager: Settings > Assetto Corsa > Python apps.)"
+Write-Host "The first line comes about 15-50 seconds after the session starts, while the voice loads."

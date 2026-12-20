@@ -1,14 +1,14 @@
 # Builds the release zip: dist\RaceCommentator-<version>.zip, laid out exactly as it goes in
 # assettocorsa\apps\python\RaceCommentator. Large downloads (Python, packages, model) are not
-# included: Install-Voice.bat fetches them.
+# included: Install.bat fetches them.
 param([Parameter(Mandatory = $true)][string]$Version)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $stage = Join-Path $root "dist\stage\RaceCommentator"
 if (Test-Path (Join-Path $root "dist\stage")) { Remove-Item (Join-Path $root "dist\stage") -Recurse -Force }
 $files = @{
-    "RaceCommentator.py" = ""; "speaker.ps1" = ""; "trackmap.py" = ""; "config.ini" = "";
-    "README.md" = ""; "INSTALL.md" = ""; "Install-Voice.bat" = ""; "install_voice.ps1" = "";
+    "RaceCommentator.py" = ""; "speaker.ps1" = ""; "trackmap.py" = ""; "phrases.py" = ""; "config.ini" = "";
+    "README.md" = ""; "INSTALL.md" = ""; "Install.bat" = ""; "install.ps1" = ""; "Install-Voice.bat" = ""; "install_voice.ps1" = "";
     "qwen_engine.py" = "qwen"; "qwen\requirements.txt" = "qwen";
     "qwen\voices\commentator.wav" = "qwen\voices"; "qwen\voices\commentator.txt" = "qwen\voices";
     "qwen\voices\engineer.wav" = "qwen\voices"; "qwen\voices\engineer.txt" = "qwen\voices"; "engineer.py" = "";

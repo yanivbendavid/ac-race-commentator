@@ -209,7 +209,40 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             $req["speed"] = $KokoroSpeed * $Pace * $MoodSpeed[$mood] / $MoodPitch[$mood]
             $req["voice"] = if ($who -eq "colour") { $KokoroVoice2 } elseif ($who -eq "engineer") { "am_michael" } else { $KokoroVoice }
         }
-        try {
+        if ($Engine -eq "qwen" -and [Math]::Abs($Pace - 1.0) -lt 0.01) {
+            # Qwen plays the line itself while it is still being made: heard about a second after this.
+            $req.Remove("output_file")
+            $req["play"] = 1
+            $req["gain"] = [Math]::Round($MoodGain[$mood] * [Math]::Max(0, $Volume) / 100.0, 3)
+            Wait-PlaybackEnd                     # a Windows-voice line from a fallback must finish first
+            try {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $script:ttsIn.WriteLine(($req | ConvertTo-Json -Compress))
+                $task = $script:tts.StandardOutput.ReadLineAsync()
+                if (-not $task.Wait(30000)) {
+                    Write-Log "$Engine stopped responding - restarting it"
+                    try { $script:tts.Kill() } catch { }
+                    $script:tts = $null
+                    [void](Start-Tts)
+                } else {
+                    $out = [string]$task.Result
+                    if ($out.StartsWith("PLAYED")) {
+                        $n = $out.Split(" ")
+                        $ci = [Globalization.CultureInfo]::InvariantCulture
+                        $dry = if ($n.Count -gt 4) { [double]::Parse($n[4], $ci) } else { 0 }
+                        Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech, heard after {2:0.0}s{3} ({4}, mood {5}{6})" -f
+                            [double]::Parse($n[1], $ci), [double]::Parse($n[2], $ci), [double]::Parse($n[3], $ci),
+                            $(if ($dry -ge 0.05) { ", gaps {0:0.0}s" -f $dry } else { "" }),
+                            $(if ($tone) { $tone } else { "-" }), $mood, $(if ($who -eq "engineer") { ", engineer" } else { "" }))
+                        $script:lastWho = $who
+                        return "*played*"
+                    }
+                }
+            } catch {
+                Write-Log ("$Engine failed: " + $_.Exception.Message)
+            }
+            $req["output_file"] = $wav           # not played: the Windows voice below says it
+        } else { try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $script:ttsIn.WriteLine(($req | ConvertTo-Json -Compress))
             $task = $script:tts.StandardOutput.ReadLineAsync()
@@ -229,7 +262,7 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             }
         } catch {
             Write-Log ("$Engine failed: " + $_.Exception.Message)
-        }
+        } }
     }
     # Fallback: Windows voice to a WAV file.
     try {
@@ -451,7 +484,7 @@ while ($true) {
         }
         $recent.Add($spoken); while ($recent.Count -gt 6) { $recent.RemoveAt(0) }
         $wav = New-SpeechWav $spoken $prio $who $mood $tone   # also overlaps the previous line's playback
-        if ($wav) { try { Start-Playback $wav $mood $who } catch { Write-Log ("playback failed: " + $_.Exception.Message) } }
+        if ($wav -and $wav -ne "*played*") { try { Start-Playback $wav $mood $who } catch { Write-Log ("playback failed: " + $_.Exception.Message) } }
     }
     $count++
     # Tell the app this line has started, so it can send the next one to prepare.
