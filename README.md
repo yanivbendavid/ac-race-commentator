@@ -24,7 +24,17 @@ races and qualifying out loud, live, from the game's telemetry, with a natural h
   (light, some or heavy, and where), "push now" when the car ahead is struggling, "defend" when the
   one behind is quicker, and "box this lap" when the fuel won't last. While you wait in the pits in
   practice and qualifying: your position, the time to beat, time left, traffic and fuel.
-- **Thousands of different lines**: about 3,900, and recent ones are avoided, so it rarely repeats itself.
+- **Corner coaching**: the engineer times every corner of your laps and tells you where you lose
+  time and what you did differently on your best one ("You're losing two tenths at Canada Corner.
+  Brake a bit later there."), and when it got better. Needs three clean laps; laps in traffic,
+  off the track or with a spin don't count.
+- **Race review**: about ten seconds after the flag, a short summary from the engineer: places gained or lost,
+  best lap, what cost the most time and one thing to work on.
+- **Championship story**: when the race is a round of a season made in the AC Lap Matcher app, the
+  commentator knows the standings, what you need today and how the points look as the cars run.
+  It only reads the season files, and says nothing about it in other races.
+- **No silence while the voice loads**: ready-made lines welcome you until the live voice is ready.
+- **Thousands of different lines**: about 4,000, and recent ones are avoided, so it rarely repeats itself.
 - **Lines start almost at once**: the Qwen voice plays a line while it is still making the rest
   of it. With a free graphics card the first words come about 0.2 s after the event; in VR, when
   the card is busy, the engine waits just long enough that the line never stops mid-sentence.
@@ -39,6 +49,8 @@ races and qualifying out loud, live, from the game's telemetry, with a natural h
 |---|---|
 | `RaceCommentator.py` | The AC app (runs on AC's embedded Python 3.3). Reads telemetry, decides what to say. |
 | `engineer.py` | The race engineer: what he says to you on team radio, and when. |
+| `coach.py` | Corner times of your own laps, for the coaching and the race review. |
+| `championship.py` | The championship story: finds the season and round, works out standings and what is needed. |
 | `phrases.py` | Extra ways to say things, for the commentator and the engineer: about 1,500 whole lines, plus openings and endings that combine into about 1,900 more. Add your own here. |
 | `trackmap.py` | Corner detection and naming from the track's AI line and sections. |
 | `speaker.ps1` | Voice helper process: makes the speech and plays it, at low priority, pipelined. |
@@ -49,13 +61,17 @@ races and qualifying out loud, live, from the game's telemetry, with a natural h
 | `kokoro_engine.py` | Kokoro neural voice, runs on the CPU. Goes in `kokoro/`. |
 | `chatterbox/voices/lead.wav` | Reference clip of the commentator's voice (male, made with Chatterbox's built-in voice). Replace it with another clean 10-20 s recording to change the voice. |
 | `qwen/voices/engineer.wav` + `.txt` | The race engineer's voice (American), made with VoiceDesign the same way. |
-| `config.ini` | Settings: voice engine, detail level, chattiness, AI mode, race engineer. |
+| `qwen/clips/*.wav` | The ready-made lines heard while the voice loads (texts in `phrases.CLIPS`). |
+| `config.ini` | Settings: voice engine, detail level, chattiness, championship, AI mode, race engineer, coaching, review. |
 | `install.ps1`, `Install.bat` | One-click installer and updater: finds the game, copies the app, turns it on, sets up the voice. |
 | `install_voice.ps1`, `Install-Voice.bat` | One-click setup of the Qwen voice (Python, packages, model) inside the app folder. |
 | `qwen/requirements.txt` | The exact package versions the Qwen voice is tested with. |
 | `tools/build_release.ps1` | Builds the release zip. |
+| `tools/make_clips.py` | Makes the ready-made lines again, for example after changing the voice. |
 
 The game never waits on the voice: all communication with the helper happens on a background thread.
+When the voice is switched off or the game closes, it goes silent at once and the voice engine ends by
+itself after the piece it is working on, instead of being killed in the middle of its work on the graphics card.
 
 ## Manual install (from the source)
 
@@ -95,4 +111,6 @@ and notes it in `voice_log.txt`.
 - `pace` = speaking speed (1.0 default, 0.9 calmer, 1.1 faster)
 - `detail` = 1–3 (3 = the whole field), `chattiness` = 1–3 (3 = almost non-stop, the default)
 - `colour_commentator` = 0 or 1 (second voice reacting; best left 0 with Chatterbox)
+- `championship` = 0 or 1 (the season story)
+- `[engineer] enabled`, `coaching`, `review` = 0 or 1
 - `[ai] enabled` = 1 for Claude-written lines (uses the `ANTHROPIC_API_KEY` environment variable)

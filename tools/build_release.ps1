@@ -11,7 +11,7 @@ $files = @{
     "README.md" = ""; "INSTALL.md" = ""; "Install.bat" = ""; "install.ps1" = ""; "Install-Voice.bat" = ""; "install_voice.ps1" = "";
     "qwen_engine.py" = "qwen"; "qwen\requirements.txt" = "qwen";
     "qwen\voices\commentator.wav" = "qwen\voices"; "qwen\voices\commentator.txt" = "qwen\voices";
-    "qwen\voices\engineer.wav" = "qwen\voices"; "qwen\voices\engineer.txt" = "qwen\voices"; "engineer.py" = "";
+    "qwen\voices\engineer.wav" = "qwen\voices"; "qwen\voices\engineer.txt" = "qwen\voices"; "engineer.py" = ""; "coach.py" = ""; "championship.py" = "";
     "kokoro_engine.py" = "kokoro";
     "chatterbox_engine.py" = "chatterbox"; "chatterbox\voices\lead.wav" = "chatterbox\voices"
 }
@@ -20,6 +20,8 @@ foreach ($f in $files.Keys) {
     New-Item -ItemType Directory -Force $dest | Out-Null
     Copy-Item (Join-Path $root $f) $dest
 }
+New-Item -ItemType Directory -Force (Join-Path $stage "qwen\clips") | Out-Null
+Copy-Item (Join-Path $root "qwen\clips\*.wav") (Join-Path $stage "qwen\clips")
 foreach ($d in "qwen", "chatterbox") { Copy-Item (Join-Path $root "pace.py") (Join-Path $stage $d) }
 $zip = Join-Path $root ("dist\RaceCommentator-" + $Version + ".zip")
 if (Test-Path $zip) { Remove-Item $zip }

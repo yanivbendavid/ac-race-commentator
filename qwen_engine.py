@@ -421,6 +421,14 @@ class Player:
         while nxt.chunks:
             self.write(nxt.chunks.popleft())
 
+    def hush(self):
+        """Silence at once and stay silent (the voice is being switched off)."""
+        with self.cv:
+            self.queue.clear()
+            self.cur = None
+            self.alive = False
+            self.cut()
+
     def busy(self):
         with self.cv:
             return bool(self.queue) or (self.cur is not None and
@@ -438,6 +446,10 @@ class Player:
         self.mm.waveOutClose(self.h)
 
 
+class Stopped(Exception):
+    """The voice is being switched off: leave the line where it is."""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--voices", required=True, help="folder with commentator.wav and commentator.txt")
@@ -446,12 +458,30 @@ def main():
     ap.add_argument("--pace", type=float, default=1.0, help="speaking speed (1.0 = natural)")
     ap.add_argument("--clone", default="icl", choices=["icl", "xvec"],
                     help="icl: closest copy of the voice; xvec: lighter and faster")
+    ap.add_argument("--stop-file", default="", help="when this file appears: go silent, finish the work "
+                    "already on the graphics card, free it and exit")
     args = ap.parse_args()
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, here)                      # for pace.py (-I skips it)
     import pace
 
     lower_priority()
+    # Killing this process in the middle of its work on the graphics card can upset the
+    # driver, so the helper asks for a stop with a file and we end between two pieces.
+    import threading
+    import time
+    stop = threading.Event()
+    player = [None]
+
+    def watch():
+        while not os.path.exists(args.stop_file):
+            time.sleep(0.05)
+        stop.set()
+        if player[0] is not None:
+            player[0].hush()
+
+    if args.stop_file:
+        threading.Thread(target=watch, daemon=True).start()
     # The libraries print to stdout; keep stdout for our protocol only.
     proto = sys.stdout
     sys.stdout = sys.stderr
@@ -466,6 +496,18 @@ def main():
     import torch
     torch.set_num_threads(2)
     from faster_qwen3_tts import FasterQwen3TTS
+    if stop.is_set():
+        return
+
+    def release():
+        """Let the graphics card finish what it was given, then hand the memory back."""
+        nonlocal model
+        import gc
+        torch.cuda.synchronize()
+        model = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
 
     model = FasterQwen3TTS.from_pretrained(find_model(here, args.model), device="cuda")
     # Voices: the commentator, and the race engineer if his clip is there.
@@ -500,7 +542,6 @@ def main():
     learned = {"commentator": {"rms": 0.05, "peak": 0.6, "radio": 0.6, "word": 0.34},
                "engineer": {"rms": 0.05, "peak": 0.6, "radio": 0.6, "word": 0.34}}
     rate = [2.0]                  # seconds of speech made per second, after the first piece
-    player = [None]
 
     def learn(d, key, value, first=False):
         if value > 0:
@@ -510,7 +551,6 @@ def main():
         """Make a line in pieces. With `line`, the pieces go to the player, which
         starts once playing can no longer run dry. Returns (seconds to make it,
         seconds of speech, seconds until it could start)."""
-        import time
         t0 = time.perf_counter()
         mood = max(0, min(3, mood))
         role = "engineer" if who == "engineer" and "engineer" in voices else "commentator"
@@ -541,10 +581,14 @@ def main():
         chunks = 0
         first_at = first_made = None
         slow = float(os.environ.get("RC_TEST_SLOW", "0"))   # testing: act like a busy graphics card
-        for chunk, _sr, _t in model.generate_voice_clone_streaming(
-                text=text, language="English", ref_audio=ref_audio, ref_text=ref_text,
-                instruct=style_for(tone, mood, "engineer" if role == "engineer" else "lead"),
-                xvec_only=(args.clone == "xvec"), chunk_size=8):
+        pieces = model.generate_voice_clone_streaming(
+            text=text, language="English", ref_audio=ref_audio, ref_text=ref_text,
+            instruct=style_for(tone, mood, "engineer" if role == "engineer" else "lead"),
+            xvec_only=(args.clone == "xvec"), chunk_size=8)
+        for chunk, _sr, _t in pieces:
+            if stop.is_set():
+                pieces.close()
+                raise Stopped()
             chunks += 1
             if slow:
                 time.sleep(slow)
@@ -589,15 +633,23 @@ def main():
         return total, made[0] / float(sr), ready_after if ready_after is not None else total
 
     # warm-up: prepares both ways of speaking and learns how loud the voices are
-    stream("Ready to go, lights out and away we go.", 1, first=True)
-    if "engineer" in voices:
-        stream("Radio check, loud and clear.", 1, who="engineer", first=True)
+    try:
+        if stop.is_set():
+            raise Stopped()
+        stream("Ready to go, lights out and away we go.", 1, first=True)
+        if "engineer" in voices:
+            stream("Radio check, loud and clear.", 1, who="engineer", first=True)
+    except Stopped:
+        release()
+        return
     proto.write("READY\n")
     proto.flush()
 
     stdin = open(sys.stdin.fileno(), "r", encoding="utf-8-sig", errors="replace", closefd=False)
     for raw in stdin:
         raw = raw.strip()
+        if stop.is_set():
+            break
         if not raw:
             continue
         reply = "ERROR"
@@ -618,18 +670,23 @@ def main():
                 finally:
                     line.done = line.ready = True
                     player[0].poke()
-                line.started.wait(30.0)           # reply once it is heard, as before
+                t_end = time.time() + 30.0        # reply once it is heard, as before
+                while not line.started.wait(0.1) and not stop.is_set() and time.time() < t_end:
+                    pass
                 reply = "PLAYED %.2f %.2f %.2f %.2f" % (made_s, audio_s, ready_s, line.dry)
             elif text and out:
                 audio, sr = speak(text, mood, tone, who)
                 write_wav(out, audio, sr)
                 reply = out
+        except Stopped:
+            break
         except Exception as e:
             sys.stderr.write("qwen error: %r\n" % (e,))
         proto.write(reply + "\n")
         proto.flush()
-    if player[0] is not None:
-        player[0].close()
+    if player[0] is not None and not stop.is_set():
+        player[0].close()                         # let the last line be heard
+    release()
 
 
 if __name__ == "__main__":

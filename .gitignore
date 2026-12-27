@@ -4,6 +4,7 @@ voice_log.txt
 crash_trace.txt
 ai_log.txt
 speaker_state.txt
+speaker_run_*
 __pycache__/
 *.pyc
 *.bak
@@ -12,6 +13,7 @@ __pycache__/
 *.wav
 !chatterbox/voices/*.wav
 !qwen/voices/*.wav
+!qwen/clips/*.wav
 samples/
 
 # large downloads: installed separately (see README)

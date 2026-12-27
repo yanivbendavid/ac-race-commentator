@@ -11,6 +11,8 @@ order, gaps) and speaks through Commentator.say(..., who="engineer").
 import random
 import struct
 
+import coach
+
 ME = 0                      # the player's car is always car 0 in Assetto Corsa
 RACE, QUALIFY = 2, 1
 
@@ -109,6 +111,7 @@ class RaceEngineer(object):
         self.b = brain
         self.fuel = Telemetry()     # fuel, damage, flags, track limits
         self.log = lambda msg: None # the app sets its log here
+        self.coach = coach.Coach()  # corner times and lap log of the player
         self.reset()
 
     def reset(self):
@@ -156,6 +159,10 @@ class RaceEngineer(object):
         self.dmg_heavy = False
         self.box_said = False
         self.push_lap = -99
+        self.flag_lap = None        # laps we had done when the leader finished
+        self.finish_at = None
+        self.review_done = False
+        self.coach.reset()
 
     # ------------------------------------------------------------------ speech
     def say(self, text, mood=1, key="eng", ttl=8.0, urgent=False, now=None):
@@ -184,10 +191,20 @@ class RaceEngineer(object):
             self.gap_hist.append((now, a, self.gap_to(a, ME) if a is not None else None,
                                   bh, self.gap_to(ME, bh) if bh is not None else None))
             self.gap_hist = self.gap_hist[-25:]
+        try:
+            self.coach.feed(now, me, self.b.tmap, self.traffic(me), self.fuel.tyres_out() >= 3,
+                            me.inc_state, self.at(ME) if me.inc_state else "")
+        except Exception as e:
+            self.log("coach error: " + repr(e))
         if self.b.session == RACE or self.b.session == -1:
             self.race(now, order, me)
         else:
             self.timed(now, order, me)
+
+    def traffic(self, me):
+        """A car close enough up the road to hold us up: this part of the lap says little."""
+        reach = max(12.0, me.speed / 3.6 * 0.6)
+        return any(i != ME and not c.in_pit and 0 < self.metres(ME, i) < reach for i, c in self.b.cars.items())
 
     def ahead_behind(self, order, me):
         try:
@@ -239,8 +256,12 @@ class RaceEngineer(object):
             self.say(t.format(P=me.pos + 1, N=("one place" if n == 1 else "{0} places".format(n))), 2, "eng_start", 8, True, now)
             return
 
-        if me.finished:
+        if phase == "finished" and self.flag_lap is None:
+            self.flag_lap = me.lap
+        # a lapped car finishes when it next crosses the line
+        if me.finished or (self.flag_lap is not None and me.lap > self.flag_lap):
             self.finish(now, me)
+            self.review(now, me, order)
             return
 
         self.incidents(now, me, order)
@@ -255,6 +276,7 @@ class RaceEngineer(object):
         if self.finish_done:
             return
         self.finish_done = True
+        self.finish_at = now
         p = me.pos + 1
         if p == 1:
             t = self.pick("win", ["Yes! Yes! P1! You won it! Fantastic job, mate!",
@@ -271,6 +293,77 @@ class RaceEngineer(object):
         t = self.pick("finish", ["That's the flag. P{P}.{X} Bring it back to the pits.",
                                  "Chequered flag, P{P}.{X} Thanks for today."])
         self.say(t.format(P=p, X=extra), 1, "eng_finish", 15, True, now)
+
+    ADVICE = {"later": ("co_later", ["Brake a bit later there.", "You can brake later, you've done it before."]),
+              "earlier": ("co_earlier", ["You're braking too deep. A bit earlier, and use the exit.",
+                                         "Brake a touch earlier and get a better exit."]),
+              "middle": ("co_middle", ["Carry more speed through the middle.", "Come off the brakes sooner and let it roll."]),
+              "exit": ("co_exit", ["Get on the power earlier.", "Work on the exit, it carries all the way down the next straight."])}
+
+    def advice(self, kind):
+        return " " + self.pick(*self.ADVICE[kind]) if kind in self.ADVICE else ""
+
+    def review(self, now, me, order):
+        """About ten seconds after the flag: the race in roughly twenty seconds."""
+        if self.review_done or not self.b.cfg.race_review or now - self.finish_at < 10 or me.speed < 0:
+            return
+        self.review_done = True
+        co, parts = self.coach, []
+        # how it went
+        sp, P = me.start_pos, me.pos + 1
+        if sp is not None:
+            n = abs(sp - me.pos)
+            N = "one place" if n == 1 else "{0} places".format(n)
+            key, opts = (("rv_up", ["Okay, quick review. P{S} to P{P}, that's {N} gained."]) if me.pos < sp else
+                         ("rv_down", ["Okay, quick review. We started P{S} and finished P{P}, so {N} lost."]) if me.pos > sp else
+                         ("rv_same", ["Okay, quick review. We started P{P} and finished P{P}."]))
+            first = self.pick(key, opts).format(S=sp + 1, P=P, N=N)
+        else:
+            first = self.b.alt("Okay, quick review. P{0} at the flag.").format(P)
+        if me.best > 0:
+            top = min(c.best for c in self.b.cars.values() if c.best > 0)
+            if me.best <= top:
+                first += self.pick("rv_fast", [" Best lap {T}, the fastest of the race."]).format(T=laptime(me.best))
+            else:
+                first += self.pick("rv_best", [" Best lap {T}, {G} off the fastest."]).format(
+                    T=laptime(me.best), G=tenths((me.best - top) / 1000.0))
+        parts.append(first)
+        # where the time went, and one thing to work on
+        text = ""
+        cost, work = co.costly(), co.work_on()
+        if cost:
+            kind, where, lost = cost
+            key, opts = {"pit": ("rv_pit", ["The stop cost about {N} seconds."]),
+                         "stopped": ("rv_stop", ["Stopping{W} cost about {N} seconds."])}.get(
+                kind, ("rv_spin", ["The moment{W} cost about {N} seconds."]))
+            text = self.pick(key, opts).format(W=where, N=int(round(lost))) + " "
+        spread = co.spread()
+        if work:
+            name, loss, kind = work
+            text += self.pick("rv_work", ["One thing to work on: {C}, about {T} a lap in it."]).format(
+                C=name, T=tenths(loss)) + self.advice(kind)
+        elif self.cuts >= 4:
+            text += self.pick("rv_limits", ["One thing to work on: track limits. We were off {N} times."]).format(N=self.cuts)
+        elif sum(1 for l in co.laps if l.slip) >= 2:
+            text += self.pick("rv_clean", ["One thing to work on: a clean race. The pace is there."])
+        elif spread is not None and spread < 1.0:
+            text += self.pick("rv_steady", ["Very consistent, all your clean laps within {T}."]).format(T=tenths(spread))
+        if text:
+            parts.append(text.strip())
+        # the championship
+        story = getattr(self.b, "story", None)
+        res = story.result(order, ME) if story else None
+        if res:
+            pts, rank, gap = res
+            X = "no points" if pts == 0 else "one point" if pts == 1 else "{0} points".format(pts)
+            if rank == 0:
+                parts.append(self.pick("rv_ch1", ["That's {X}, and we lead the championship."]).format(X=X))
+            else:
+                parts.append(self.pick("rv_ch", ["That's {X}. P{R} in the championship, {G} off the top."]).format(
+                    X=X, R=rank + 1, G="1 point" if gap == 1 else "level on points" if gap == 0 else "{0} points".format(gap)
+                    ).replace("level on points off the top", "level on points with the top"))
+        for i, t in enumerate(parts):
+            self.say(t, 1, "eng_review{0}".format(i), 60, True, now)
 
     def incidents(self, now, me, order):
         st = me.inc_state
@@ -705,13 +798,17 @@ class RaceEngineer(object):
             self.say(txt, 1, "eng_lap", 10, True, now)
         else:
             d = (me.last - me.best) / 1000.0 if me.best > 0 else 0
-            self.say(self.b.alt("{0}, no improvement. {1} off your best.").format(T, tenths(d)), 0, "eng_lap", 10, False, now)
+            t = self.b.alt("{0}, no improvement. {1} off your best.").format(T, tenths(d))
+            lost = self.coach.lap_loss() if b.cfg.coaching else None
+            if lost:
+                t += self.pick("co_lap", [" You lost {T} at {C}.", " Most of it at {C}, {T}."]).format(C=lost[0], T=tenths(lost[1]))
+            self.say(t, 0, "eng_lap", 10, False, now)
 
     # ------------------------------------------------------------------ quiet moments
     # The commentator offers his quiet-moment slots; the engineer takes one every so
     # often instead (so the total talk, and the work for the voice, stay the same).
     CHAT_EVERY = {1: None, 2: 35.0, 3: 16.0}
-    TOPIC_COOLDOWN = {"pit_status": 60, "pit_target": 70, "pit_behind": 90, "pit_time": 90, "pit_track": 60,
+    TOPIC_COOLDOWN = {"coach": 45, "pit_status": 60, "pit_target": 70, "pit_behind": 90, "pit_time": 90, "pit_track": 60,
                       "pit_fuel": 240, "pit_wait": 75, "ahead": 25, "behind": 30, "delta": 30, "leader": 90, "tyres": 90,
                       "pace": 75, "fuel": 120, "laps": 100, "time": 240, "session": 60, "encourage": 70}
 
@@ -731,12 +828,12 @@ class RaceEngineer(object):
             return False
         if waiting:
             topics = [("pit_status", 3), ("pit_target", 2), ("pit_behind", 2), ("pit_time", 2),
-                      ("pit_track", 2), ("pit_fuel", 1), ("pit_wait", 1.5)]
+                      ("pit_track", 2), ("pit_fuel", 1), ("pit_wait", 1.5), ("coach", 4)]
         elif race:
             topics = [("ahead", 4), ("behind", 3), ("delta", 2), ("leader", 1), ("tyres", 1.5),
-                      ("pace", 1.5), ("fuel", 1), ("laps", 1), ("encourage", 1)]
+                      ("pace", 1.5), ("fuel", 1), ("laps", 1), ("encourage", 1), ("coach", 6)]
         else:
-            topics = [("delta", 4), ("session", 3), ("time", 1.5), ("tyres", 1.5), ("encourage", 1)]
+            topics = [("coach", 6), ("delta", 4), ("session", 3), ("time", 1.5), ("tyres", 1.5), ("encourage", 1)]
         pool = [t for t in topics if t[0] != self.last_topic
                 and now - self.topic_used.get(t[0], -999) >= self.TOPIC_COOLDOWN.get(t[0], 30)]
         while pool:
@@ -958,6 +1055,20 @@ class RaceEngineer(object):
 
     def topic_pit_wait(self, now, order, me):
         return self.pick("pit_wait", ["No rush. Go when you feel ready.", "Take your time. Think the lap through."])
+
+    def topic_coach(self, now, order, me):
+        if not self.b.cfg.coaching:
+            return None
+        tip = self.coach.tip()
+        if not tip:
+            return None
+        kind, corner, secs, how = tip
+        self.log("coach: {0} {1} {2:.2f} {3}".format(kind, corner, secs, how))
+        if kind == "better":
+            return self.pick("co_better", ["Better at {C}, that's {T} found.", "{C} was much better, {T} quicker."]).format(
+                C=corner, T=tenths(secs))
+        return self.pick("co_lose", ["You're losing {T} at {C}.", "{C} is where the time is, {T} a lap."]).format(
+            C=corner, T=tenths(secs)) + self.advice(how)
 
     def topic_encourage(self, now, order, me):
         opts = ["Looking good. Keep it clean.", "Nice and smooth, keep doing what you're doing.",

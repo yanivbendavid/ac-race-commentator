@@ -27,11 +27,13 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 AC_ROOT = os.path.abspath(os.path.join(APP_DIR, "..", "..", ".."))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+import championship  # noqa: E402  (the season kept by the Lap Matcher app)
 import phrases   # noqa: E402  (more ways to say things)
 import trackmap  # noqa: E402  (lives next to this file)
 LOG_FILE = os.path.join(APP_DIR, "commentary_log.txt")
 SPEAKER_PS1 = os.path.join(APP_DIR, "speaker.ps1")
-STATE_FILE = os.path.join(APP_DIR, "speaker_state.txt")
+RUN_FILE = os.path.join(APP_DIR, "speaker_run_{0}.{1}")     # one pair (state, stop) per started voice
+CLIPS_DIR = os.path.join(APP_DIR, "qwen", "clips")
 CONFIG_FILE = os.path.join(APP_DIR, "config.ini")
 AI_LOG_FILE = os.path.join(APP_DIR, "ai_log.txt")
 VOICE_LOG_FILE = os.path.join(APP_DIR, "voice_log.txt")
@@ -219,6 +221,9 @@ class Config(object):
         self.kokoro_threads = 2
         self.slow_switch = False
         self.engineer = True
+        self.coaching = True
+        self.race_review = True
+        self.championship = True
         self.colour_voice = "bf_emma"
         self.chatterbox_model = "turbo"
         self.pace = 1.0
@@ -245,6 +250,9 @@ class Config(object):
             self.kokoro_threads = max(1, min(8, cp.getint("voice", "kokoro_threads", fallback=self.kokoro_threads)))
             self.slow_switch = cp.getboolean("voice", "slow_switch", fallback=self.slow_switch)
             self.engineer = cp.getboolean("engineer", "enabled", fallback=self.engineer)
+            self.coaching = cp.getboolean("engineer", "coaching", fallback=self.coaching)
+            self.race_review = cp.getboolean("engineer", "review", fallback=self.race_review)
+            self.championship = cp.getboolean("commentary", "championship", fallback=self.championship)
             self.colour_voice = cp.get("voice", "colour_voice", fallback=self.colour_voice).strip() or self.colour_voice
             self.pace = max(0.7, min(1.4, cp.getfloat("voice", "pace", fallback=self.pace)))
             self.chatterbox_model = cp.get("voice", "chatterbox_model", fallback=self.chatterbox_model).strip().lower() or "turbo"
@@ -355,13 +363,26 @@ class Voice(object):
         self.started_at = 0.0
         self.ready_at = 0.0         # when the voice model finished loading
         self.updates = []           # (sequence number, text actually spoken)
+        self.runs = 0
+        self.state_file = self.stop_file = ""
+        self.clear_old_files()
         if cfg.voice_enabled:
             self.start()
+
+    @staticmethod
+    def clear_old_files():
+        """Left behind only when a voice helper was killed."""
+        try:
+            for n in os.listdir(APP_DIR):
+                if n.startswith("speaker_run_") or n == "speaker_state.txt":
+                    os.remove(os.path.join(APP_DIR, n))
+        except Exception:
+            pass
 
     def build_args(self):
         args = ["powershell.exe", "-NoProfile", "-NonInteractive",
                 "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                "-File", SPEAKER_PS1, "-StateFile", STATE_FILE,
+                "-File", SPEAKER_PS1, "-StateFile", self.state_file, "-StopFile", self.stop_file,
                 "-Rate", str(self.cfg.rate), "-Volume", str(self.cfg.volume),
                 "-LogFile", VOICE_LOG_FILE]
         if self.cfg.voice_name:
@@ -391,10 +412,10 @@ class Voice(object):
     def start(self):
         try:
             import subprocess
-            try:
-                os.remove(STATE_FILE)
-            except Exception:
-                pass
+            # Own files for every start: an earlier voice may still be finishing its work.
+            self.runs += 1
+            run = "{0}_{1}".format(int(time.time()), self.runs)
+            self.state_file, self.stop_file = RUN_FILE.format(run, "state"), RUN_FILE.format(run, "stop")
             proc = subprocess.Popen(self.build_args(), stdin=subprocess.PIPE,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     creationflags=0x08000000 | 0x00004000)  # NO_WINDOW | BELOW_NORMAL
@@ -407,7 +428,7 @@ class Voice(object):
                 self.done = 0
                 self.updates = []
                 self.outbox = []
-            t = threading.Thread(target=self._worker, args=(proc,))
+            t = threading.Thread(target=self._worker, args=(proc, self.state_file))
             t.daemon = True
             t.start()
             log("speaker started")
@@ -415,7 +436,7 @@ class Voice(object):
             self.proc = None
             log("could not start speaker: " + str(e))
 
-    def _worker(self, proc):
+    def _worker(self, proc, state_file):
         """Background thread: feeds the helper and reads its progress."""
         last_read = 0.0
         while True:
@@ -437,7 +458,7 @@ class Voice(object):
             if now - last_read > 0.15:
                 last_read = now
                 try:
-                    with open(STATE_FILE, "r", encoding="utf-8-sig") as f:
+                    with open(state_file, "r", encoding="utf-8-sig") as f:
                         raw = f.read()
                     parts = raw.split("\t", 1)
                     done = int(parts[0].strip() or 0)
@@ -462,26 +483,66 @@ class Voice(object):
             self.wake.wait(0.1)
             self.wake.clear()
 
-    def stop(self):
+    def stop(self, closing=False):
+        """Switches the voice off without waiting: silent at once, and the voice engine
+        ends by itself as soon as the graphics card has done the piece it is working on.
+        (Killing it in the middle of its work was followed by driver resets.)"""
         with self.lock:
             proc = self.proc
             self.proc = None
             self.outbox = []
         self.wake.set()
-        if proc:
-            try:
-                # End the helper and its voice engine together, so the voice stops using
-                # the graphics card / CPU at once. taskkill runs on its own (no waiting).
-                import subprocess
-                subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=0x08000000)
-            except Exception:
-                pass
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
+        if not proc:
+            return
+        try:
+            with open(self.stop_file, "w") as f:
+                f.write("stop")
+        except Exception as e:
+            log("could not write the stop file: " + repr(e))
+        try:
+            proc.stdin.close()          # the helper takes this as a stop too
+        except Exception:
+            pass
+        if not closing:                 # when the game closes, the helper sees to it alone
+            t = threading.Thread(target=self._reap, args=(proc, 40.0 if self.ready else 100.0))
+            t.daemon = True
+            t.start()
+
+    @staticmethod
+    def _reap(proc, limit):
+        """Background thread: ends a helper that is stuck and did not stop by itself."""
+        end = time.time() + limit
+        while time.time() < end:
+            if proc.poll() is not None:
+                return
+            time.sleep(0.25)
+        log("speaker did not stop by itself - ending it")
+        try:
+            import subprocess
+            subprocess.call(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=0x08000000)
+        except Exception:
+            pass
+
+    def loading(self, now):
+        """True while the helper is still loading its voice model."""
+        return self.proc is not None and not self.ready and now - self.started_at < 170
+
+    def play_clip(self, name, mood=1):
+        """A ready-made sound file from qwen/clips: can be heard while the voice is loading.
+        Returns its length in seconds, 0 when it isn't there."""
+        path = os.path.join(CLIPS_DIR, name + ".wav")
+        try:
+            secs = (os.path.getsize(path) - 44) / 48000.0       # 24 kHz, 16-bit mono
+        except Exception:
+            return 0.0
+        with self.lock:
+            if self.proc is None or secs <= 0:
+                return 0.0
+            self.outbox.append((json.dumps({"clip": name + ".wav", "mood": mood}) + "\n").encode("utf-8"))
+        self.wake.set()
+        return secs
 
     def take_updates(self):
         with self.lock:
@@ -501,12 +562,10 @@ class Voice(object):
             proc, done, sent = self.proc, self.done, self.sent
         if proc is None:
             return now < self.est_end
+        if self.loading(now):
+            return True                 # lines wait in the queue, where old news drops out
         if done >= sent:
             return False
-        if not self.ready:
-            # still loading its voice model (Chatterbox can take a minute on first start)
-            if now - self.started_at < 170:
-                return True
         # Watchdog: the helper hasn't started the last line for far too long. Time spent
         # loading the voice doesn't count: in VR that alone can take 50 seconds.
         # The 100 s leave the helper time to reload a stuck voice engine by itself.
@@ -635,13 +694,37 @@ class Commentator(object):
         self.say_who = "lead"
         self.tick_acc = 0.0
         self.engineer = None
+        self.story = None
         self.reset()
+        if cfg.championship:
+            try:
+                self.story = championship.Story(self)
+                self.story.log = log
+            except Exception as e:
+                log("championship story not available: " + repr(e))
         try:
             import engineer
             self.engineer = engineer.RaceEngineer(self)
             self.engineer.log = log
         except Exception as e:
             log("race engineer not available: " + repr(e))
+
+    ordinal = staticmethod(ordinal)
+
+    def tell(self, what, *args):
+        """Championship story, when this race belongs to a season. Never in the way of the rest."""
+        if self.story:
+            try:
+                return getattr(self.story, what)(*args)
+            except Exception as e:
+                log("championship error: " + repr(e))
+                self.story = None
+
+    def find_season(self):
+        try:
+            self.tell("find", ac.getTrackName(0), ac.getTrackConfiguration(0))
+        except Exception as e:
+            log("championship error: " + repr(e))
 
     # -- state ------------------------------------------------------------
     def reset(self):
@@ -684,9 +767,13 @@ class Commentator(object):
         self.flag_at = None
         self.last_rundown = 0.0
         self.top_word = "pole"
+        self.clip_next = None       # when the next ready-made line may be played
+        self.clips_played = []
         self.recent_laps = []       # (time, car) of completed laps, for lap-time calls
         self.lap_called = {}        # car -> lap count whose time was already called
         self.last_wobble_call = -999.0
+        if self.story:
+            self.story.reset()
         if self.engineer:
             self.engineer.reset()
 
@@ -768,6 +855,36 @@ class Commentator(object):
             self.on_line(line.text)
         if line.follow:
             self.do_react(*(line.follow + (now,)))
+
+    # -- ready-made lines while the voice is loading -----------------------------
+    CLIP_GAP = 9.0                  # quiet seconds between two of them
+    CLIP_WAITS = 3                  # how many follow the welcome
+
+    def clip(self, kind, now):
+        """Play a ready-made line of this kind (phrases.CLIPS), if the voice is still loading."""
+        if self.cfg.engine != "qwen" or not self.voice.loading(now):
+            return False
+        names = sorted(n for n in phrases.CLIPS if n.rstrip("0123456789") == kind and n not in self.clips_played)
+        random.shuffle(names)
+        for n in names:
+            secs = self.voice.play_clip(n, 2 if kind == "start" else 1)
+            if secs:
+                self.clips_played.append(n)
+                self.clip_next = now + secs + self.CLIP_GAP
+                text = phrases.CLIPS[n]
+                self.history.append([0, text])
+                self.write_log(text)
+                if self.on_line:
+                    self.on_line(text)
+                return True
+        return False
+
+    def clip_wait(self, now, kind):
+        """Another ready-made line, when the voice takes long to load."""
+        if self.clip_next is None or now < self.clip_next:
+            return
+        if len([n for n in self.clips_played if n.startswith("wait")]) >= self.CLIP_WAITS or not self.clip(kind, now):
+            self.clip_next = None
 
     def write_log(self, text):
         try:
@@ -1147,17 +1264,20 @@ class Commentator(object):
             if not self.intro_done:
                 self.intro_done = True
                 self.grid_intro(now, order)
+            self.clip_wait(now, "wait")
             if leader.lap == 0 and len(moving) >= max(1, len(self.cars) // 3):
                 self.phase = "racing"
                 self.race_start_t = now
                 self.queue = [l for l in self.queue if l.prio >= 100]
-                t = self.pick("start", [
-                    "Lights out, and away we go!",
-                    "And it's lights out! Away they go here at {track}!",
-                    "Green light! And we are racing at {track}!",
-                    "Here we go, lights out, and a clean getaway from the front!",
-                ])
-                self.say(t.format(track=self.track_name), 100, 6, now=now)
+                self.clip_next = None
+                if not self.clip("start", now):
+                    t = self.pick("start", [
+                        "Lights out, and away we go!",
+                        "And it's lights out! Away they go here at {track}!",
+                        "Green light! And we are racing at {track}!",
+                        "Here we go, lights out, and a clean getaway from the front!",
+                    ])
+                    self.say(t.format(track=self.track_name), 100, 6, now=now)
                 self.confirmed_order = order
                 for p, idx in enumerate(order):
                     self.cars[idx].start_pos = p
@@ -1165,6 +1285,7 @@ class Commentator(object):
 
         if self.phase == "finished":
             self.check_finishers(now, order)
+            self.tell("after", now, order)
             return
 
         self.check_overtakes(now, order)
@@ -1210,16 +1331,25 @@ class Commentator(object):
         n = len(order)
         pole = self.nm(order[0])
         laps = (" over {0} laps".format(self.total_laps) if self.total_laps else "")
-        t = self.pick("intro", [
-            "Welcome to {track}. {n} cars on the grid, and {pole} starts from pole position.",
-            "Hello and welcome to {track}! {n} drivers ready to go{laps}, {pole} on pole.",
-        ])
-        self.say(t.format(track=self.track_name, n=n, pole=pole, laps=laps), 95, 30, now=now)
+        slow = self.voice.loading(now)          # keep these lines until the voice is there
+        if self.clip("race", now):              # welcomed already
+            t = self.pick("intro2", [
+                "{n} cars on the grid here at {track}{laps}, and {pole} is on pole.",
+                "This is {track}. {pole} starts from pole position, with {n} cars in the field.",
+            ])
+        else:
+            t = self.pick("intro", [
+                "Welcome to {track}. {n} cars on the grid, and {pole} starts from pole position.",
+                "Hello and welcome to {track}! {n} drivers ready to go{laps}, {pole} on pole.",
+            ])
+        self.say(t.format(track=self.track_name, n=n, pole=pole, laps=laps), 95, 120 if slow else 30, now=now)
         if n > 1:
-            self.say(self.alt("Alongside on the front row, {0}.").format(self.nm(order[1])), 90, 30, now=now)
+            self.say(self.alt("Alongside on the front row, {0}.").format(self.nm(order[1])), 90, 120 if slow else 30, now=now)
+        self.find_season()
+        self.tell("intro", now, 120 if slow else 90)
         if self.focused in self.cars and self.focused not in order[:2]:
             fp = order.index(self.focused) if self.focused in order else 0
-            self.say(self.alt("{0} lines up in {1}.").format(self.nm(self.focused), ordinal(fp)), 85, 30, now=now)
+            self.say(self.alt("{0} lines up in {1}.").format(self.nm(self.focused), ordinal(fp)), 85, 120 if slow else 30, now=now)
         if self.cfg.detail >= 3 and n > 2:
             self.grid_rundown(now, order)
 
@@ -1799,7 +1929,7 @@ class Commentator(object):
         return now - self.last_spoken >= gap and now - self.last_filler >= gap
 
     # Least time between two calls of the same kind (seconds), so non-stop talk stays varied.
-    OPT_COOLDOWN = {"lead": 30, "closest": 40, "focus": 20, "leaderloc": 30, "speed": 120,
+    OPT_COOLDOWN = {"champ": 75, "lead": 30, "closest": 40, "focus": 20, "leaderloc": 30, "speed": 120,
                     "laps": 60, "ontrack": 60, "classic": 12, "tfocus": 15}
 
     def run_fill(self, now, opts, *args):
@@ -1841,6 +1971,8 @@ class Commentator(object):
             opts.append(("speed", self.fill_speed, 0.4))
         if self.total_laps:
             opts.append(("laps", self.fill_laps, 0.5))
+        if self.story and self.story.season:
+            opts.append(("champ", lambda t, o: self.tell("fill", t, o), 2.5))
         self.run_fill(now, opts, order)
 
     def fill_field(self, now, order):
@@ -2055,18 +2187,28 @@ class Commentator(object):
             kind = "qualifying" if quali else "practice"
             mins = int(round(self.time_left / 60.0)) if self.time_left > 0 else 0
             length = " {0} minutes on the clock, and".format(mins) if mins > 0 else ""
-            t = self.pick("qintro", [
-                "Welcome to {K} here at {TR}.{L} {N} cars ready to go.",
-                "Hello and welcome to {TR}, it's {K}.{L} {N} drivers fighting for {TOP}.",
-            ])
+            slow = self.voice.loading(now)
+            if self.clip("quali" if quali else "practice", now):
+                t = self.pick("qintro2", [
+                    "This is {K} here at {TR}, with {N} cars ready to go.",
+                    "{N} drivers here at {TR} for {K}, all of them after {TOP}.",
+                ])
+            else:
+                t = self.pick("qintro", [
+                    "Welcome to {K} here at {TR}.{L} {N} cars ready to go.",
+                    "Hello and welcome to {TR}, it's {K}.{L} {N} drivers fighting for {TOP}.",
+                ])
             self.say(t.format(K=kind, TR=self.track_name, L=length, N=len(order),
-                              TOP=self.top_word), 60, 20, now=now)
+                              TOP=self.top_word), 60, 120 if slow else 20, now=now)
+            self.find_season()
+            self.tell("timed_intro", now, kind, 120 if slow else 30)
             for c in self.cars.values():
                 c.seen_lap = c.lap
                 c.seen_best = c.best
             ranking = self.timed_ranking()
             self.pole_idx = ranking[0].idx if ranking else None
             return
+        self.clip_wait(now, "waitq")
         self.check_time_left(now)
         self.check_pit_traffic(now)
         self.check_incidents(now, False)
@@ -2604,7 +2746,7 @@ def acUpdate(deltaT):
 
 def acShutdown():
     if voice:
-        voice.stop()
+        voice.stop(closing=True)
     if brain:
         brain.session_info.close()
         if brain.engineer:

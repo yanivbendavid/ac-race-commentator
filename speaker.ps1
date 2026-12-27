@@ -4,10 +4,12 @@
 # - AI mode (-Ai): asks Claude to write the line first; falls back to "text".
 # - Pipelined: while one line plays, the next is already being generated.
 # - Runs at below-normal priority so the game keeps the CPU.
+# - A line {"clip": "x.wav"} plays a ready-made sound file, also while the voice is still loading.
 # When a line STARTS playing it writes "<count><TAB><spoken text>" to StateFile,
 # which tells the app it can send the next line.
 param(
     [string]$StateFile = "",
+    [string]$StopFile = "",             # when this file appears the voice stops: at once, but tidily
     [string]$Voice = "",
     [int]$Rate = 1,
     [int]$Volume = 100,
@@ -98,6 +100,71 @@ if (-not $picked) {
     if ($choice) { try { $synth.SelectVoice($choice.Name) } catch { } }
 }
 
+# ---------------------------------------------------------------- game watch
+# Keep a handle on the game (our parent process), so if the game disappears we can log
+# how it ended: a normal exit or the kind of crash.
+$game = $null
+try {
+    $ppid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
+    $game = [Diagnostics.Process]::GetProcessById([int]$ppid)
+    $null = $game.Handle          # opens the handle now; needed to read the exit code later
+    $gameName = $game.ProcessName
+} catch { $game = $null }
+
+# ---------------------------------------------------------------- input and stopping
+# Lines from the game are read in the background, so we can keep an eye on the stop file.
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding $false))
+$nextLine = $reader.ReadLineAsync()
+$stopping = $false
+$ttsReady = $false
+
+function Test-Stop {
+    if (-not $script:stopping) {
+        if ($StopFile -and [IO.File]::Exists($StopFile)) { $script:stopping = $true }
+        elseif ($script:game -and $script:game.HasExited) { $script:stopping = $true }
+        if ($script:stopping -and $script:player) { try { $script:player.Stop() } catch { }; $script:playEnd = [DateTime]::MinValue }
+    }
+    return $script:stopping
+}
+
+# Waits for a reply of the voice engine: "ok", "timeout" or "stop". With -Clips it also
+# plays ready-made clips the game asks for in the meantime.
+function Wait-Reply($task, [int]$ms, [switch]$Clips) {
+    $until = [DateTime]::UtcNow.AddMilliseconds($ms)
+    while (-not $task.Wait(50)) {
+        if (Test-Stop) { return "stop" }
+        if ([DateTime]::UtcNow -gt $until) { return "timeout" }
+        if ($Clips -and $script:nextLine.IsCompleted) {
+            $l = $script:nextLine.Result
+            if ($null -eq $l) { $script:stopping = $true; return "stop" }
+            if ($l -match '^\s*\{"clip"') { Invoke-Clip $l; $script:nextLine = $script:reader.ReadLineAsync() }
+        }
+    }
+    return "ok"
+}
+
+function Invoke-Clip([string]$json) {
+    try {
+        $c = $json | ConvertFrom-Json
+        $file = Join-Path (Join-Path $QwenDir "clips") ([IO.Path]::GetFileName([string]$c.clip))
+        if (Test-Path -LiteralPath $file) { Start-Playback $file ([int]$c.mood) "lead"; Write-Log ("played ready-made " + $c.clip) }
+        else { Write-Log ("clip not found: " + $file) }
+    } catch { Write-Log ("clip failed: " + $_.Exception.Message) }
+}
+
+# Ends the voice engine without cutting off its work on the graphics card. Killing it is
+# only the last resort: that has been followed by driver resets.
+function Stop-Tts {
+    if (-not $script:tts -or $script:tts.HasExited) { return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    if ($StopFile -and $script:stopping) { try { [IO.File]::WriteAllText($StopFile, "stop") } catch { } }
+    try { $script:ttsIn.Close() } catch { }
+    $limit = if ($script:ttsReady) { 15000 } else { 75000 }     # still loading: it stops when that is done
+    if ($script:tts.WaitForExit($limit)) { Write-Log ("voice engine closed by itself in {0:0.0}s" -f $sw.Elapsed.TotalSeconds) }
+    else { Write-Log "voice engine did not close - ending it"; try { $script:tts.Kill() } catch { } }
+    $script:tts = $null
+}
+
 # ---------------------------------------------------------------- neural engines (Kokoro / Piper)
 $wavDir = Join-Path $env:TEMP "RaceCommentatorVoice"
 New-Item -ItemType Directory -Force $wavDir | Out-Null
@@ -129,6 +196,7 @@ function Start-Tts {
         if (-not ((Test-Path $py) -and (Test-Path $script_))) { Write-Log "Qwen not found in $QwenDir"; return $false }
         $psi.FileName = $py
         $psi.Arguments = "-I `"$script_`" --pace " + [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $Pace) + " --voices `"" + (Join-Path $QwenDir "voices") + "`""
+        if ($StopFile) { $psi.Arguments += " --stop-file `"$StopFile`"" }
         $psi.WorkingDirectory = $QwenDir
     } elseif ($Engine -eq "piper") {
         if (-not ($PiperExe -and (Test-Path $PiperExe) -and $PiperModel -and (Test-Path $PiperModel))) { Write-Log "Piper not found"; return $false }
@@ -150,10 +218,13 @@ function Start-Tts {
         $script:ttsIn = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding $false))
         $script:ttsIn.AutoFlush = $true
         $script:tts = $p
+        $script:ttsReady = $false
         if ($Engine -ne "piper") {
             # wait for the model to load (Chatterbox takes a while on the first start)
             $task = $p.StandardOutput.ReadLineAsync()
-            $first = if ($task.Wait(150000)) { $task.Result } else { "timeout" }
+            $r = Wait-Reply $task 150000 -Clips
+            if ($r -eq "stop") { return $false }
+            $first = if ($r -eq "ok") { $task.Result } else { $r }
             if ($first -ne "READY") {
                 Write-Log "$Engine failed to start: $first"
                 try { if (-not $p.HasExited) { $p.Kill() } } catch { }
@@ -161,6 +232,7 @@ function Start-Tts {
                 return $false
             }
         }
+        $script:ttsReady = $true
         Write-Log "$Engine voice engine started"
         return $true
     } catch {
@@ -219,7 +291,9 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
                 $sw = [Diagnostics.Stopwatch]::StartNew()
                 $script:ttsIn.WriteLine(($req | ConvertTo-Json -Compress))
                 $task = $script:tts.StandardOutput.ReadLineAsync()
-                if (-not $task.Wait(30000)) {
+                $r = Wait-Reply $task 30000
+                if ($r -eq "stop") { return $null }
+                if ($r -eq "timeout") {
                     Write-Log "$Engine stopped responding - restarting it"
                     try { $script:tts.Kill() } catch { }
                     $script:tts = $null
@@ -246,7 +320,9 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $script:ttsIn.WriteLine(($req | ConvertTo-Json -Compress))
             $task = $script:tts.StandardOutput.ReadLineAsync()
-            if (-not $task.Wait(20000)) {
+            $r = Wait-Reply $task 20000
+            if ($r -eq "stop") { return $null }
+            if ($r -eq "timeout") {
                 Write-Log "$Engine stopped responding - restarting it"
                 try { $script:tts.Kill() } catch { }
                 $script:tts = $null
@@ -281,7 +357,7 @@ $player = $null; $playStream = $null
 $playEnd = [DateTime]::MinValue
 
 function Wait-PlaybackEnd {
-    while ([DateTime]::UtcNow -lt $script:playEnd) { Start-Sleep -Milliseconds 15 }
+    while ([DateTime]::UtcNow -lt $script:playEnd -and -not (Test-Stop)) { Start-Sleep -Milliseconds 15 }
 }
 
 $lastWho = "lead"
@@ -317,16 +393,16 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
 }
 
 if ($Engine -ne "windows") {
-    $ok = Start-Tts
+    $ok = (Start-Tts) -or $stopping
     if (-not $ok -and $Engine -eq "qwen") {
         Write-Log "Falling back to Chatterbox"
         $Engine = "chatterbox"
-        $ok = Start-Tts
+        $ok = (Start-Tts) -or $stopping
     }
     if (-not $ok -and $Engine -eq "chatterbox" -and $SlowSwitch) {   # Kokoro loads the CPU: only if allowed
         Write-Log "Falling back to Kokoro"
         $Engine = "kokoro"
-        $ok = Start-Tts
+        $ok = (Start-Tts) -or $stopping
     }
     if (-not $ok) { Write-Log "Falling back to the Windows voice" }
 }
@@ -421,17 +497,6 @@ function Get-AiLine([string]$eventText, [string]$ctx) {
 # Log any script error instead of dying silently, and keep going.
 trap { Write-Log ("helper error at line {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message); continue }
 
-# ---------------------------------------------------------------- game watch
-# Keep a handle on the game (our parent process), so if the game disappears we can log
-# how it ended: a normal exit or the kind of crash.
-$game = $null
-try {
-    $ppid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
-    $game = [Diagnostics.Process]::GetProcessById([int]$ppid)
-    $null = $game.Handle          # opens the handle now; needed to read the exit code later
-    $gameName = $game.ProcessName
-} catch { $game = $null }
-
 function Write-GameExit {
     if (-not $game) { return }
     try {
@@ -455,14 +520,16 @@ function Write-GameExit {
 }
 
 # ---------------------------------------------------------------- main loop
-[Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
-$reader = [Console]::In
 $count = 0
-if ($StateFile) { [IO.File]::WriteAllText($StateFile, "0") }
+if ($StateFile -and -not (Test-Stop)) { [IO.File]::WriteAllText($StateFile, "0") }
 
-while ($true) {
-    $line = $reader.ReadLine()
-    if ($null -eq $line) { Write-Log "lost the connection to the game (it closed or crashed) - stopping"; Write-GameExit; break }
+while (-not (Test-Stop)) {
+    if ($nextLine.IsFaulted) { break }
+    if (-not $nextLine.Wait(50)) { continue }
+    $line = $nextLine.Result
+    if ($null -eq $line) { break }
+    $nextLine = $reader.ReadLineAsync()
+    if ($line -match '^\s*\{"clip"') { Invoke-Clip $line; continue }
     $line = $line.Trim([char]0xFEFF, [char]0x20, [char]0x09)
     $spoken = ""
     if ($line) {
@@ -488,9 +555,16 @@ while ($true) {
     }
     $count++
     # Tell the app this line has started, so it can send the next one to prepare.
-    if ($StateFile) { try { [IO.File]::WriteAllText($StateFile, "$count`t$spoken", [Text.Encoding]::UTF8) } catch { } }
+    if ($StateFile -and -not (Test-Stop)) { try { [IO.File]::WriteAllText($StateFile, "$count`t$spoken", [Text.Encoding]::UTF8) } catch { } }
 }
-Wait-PlaybackEnd
+$asked = $StopFile -and [IO.File]::Exists($StopFile)
+$stopping = $true                                # nothing left to say: whoever was listening is gone
+if ($player) { try { $player.Stop() } catch { } }
+Stop-Tts
+if ($asked) { Write-Log "voice stopped (switched off, or the session ended)" }
+else { Write-Log "lost the connection to the game (it closed or crashed) - stopping" }
+Write-GameExit
 if ($http) { $http.Dispose() }
-if ($tts -and -not $tts.HasExited) { try { $ttsIn.Close(); $tts.WaitForExit(2000) | Out-Null; if (-not $tts.HasExited) { $tts.Kill() } } catch { } }
 $synth.Dispose()
+foreach ($f in $StateFile, $StopFile) { if ($f) { try { [IO.File]::Delete($f) } catch { } } }
+[Environment]::Exit(0)
