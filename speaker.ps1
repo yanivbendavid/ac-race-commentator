@@ -5,6 +5,8 @@
 # - Pipelined: while one line plays, the next is already being generated.
 # - Runs at below-normal priority so the game keeps the CPU.
 # - A line {"clip": "x.wav"} plays a ready-made sound file, also while the voice is still loading.
+# - A line with "parts" plays recordings from qwen\library and qwen\names joined together.
+# - A line {"record": "x.wav", "text": "..."} records a driver's name for later, without playing it.
 # When a line STARTS playing it writes "<count><TAB><spoken text>" to StateFile,
 # which tells the app it can send the next line.
 param(
@@ -31,6 +33,7 @@ param(
     [int]$SlowSwitch = 0,                 # 1 = allow Kokoro (CPU) as a backup voice: if the GPU voice falls behind or will not start
     [string]$ChatterboxDir = "",
     [string]$QwenDir = "",
+    [switch]$NoModel,                     # Qwen: only play recordings, never load the model (no graphics card)
     [double]$Pace = 1.0,                  # extra speaking speed (Chatterbox and Kokoro)
     [string]$ChatterboxModel = "turbo",   # turbo (fast) or standard (emotion dial, too slow in-game)
     [double]$KeepUpMargin = 0.5          # seconds of slack before Chatterbox counts as too slow
@@ -137,7 +140,7 @@ function Wait-Reply($task, [int]$ms, [switch]$Clips) {
         if ($Clips -and $script:nextLine.IsCompleted) {
             $l = $script:nextLine.Result
             if ($null -eq $l) { $script:stopping = $true; return "stop" }
-            if ($l -match '^\s*\{"clip"') { Invoke-Clip $l; $script:nextLine = $script:reader.ReadLineAsync() }
+            if ($l -match '"clip"\s*:') { Invoke-Clip $l; $script:nextLine = $script:reader.ReadLineAsync() }
         }
     }
     return "ok"
@@ -147,9 +150,36 @@ function Invoke-Clip([string]$json) {
     try {
         $c = $json | ConvertFrom-Json
         $file = Join-Path (Join-Path $QwenDir "clips") ([IO.Path]::GetFileName([string]$c.clip))
-        if (Test-Path -LiteralPath $file) { Start-Playback $file ([int]$c.mood) "lead"; Write-Log ("played ready-made " + $c.clip) }
+        if ($c.cut -and $script:player) { try { $script:player.Stop() } catch { }; $script:playEnd = [DateTime]::MinValue }
+        if (Test-Path -LiteralPath $file) { Start-Playback $file ([int]$c.mood) $(if ($c.who) { [string]$c.who } else { "lead" }); Write-Log ("played ready-made " + $c.clip) }
         else { Write-Log ("clip not found: " + $file) }
     } catch { Write-Log ("clip failed: " + $_.Exception.Message) }
+}
+
+# Records a driver's name once; every later race uses the recording.
+function Invoke-Record([string]$json) {
+    if ($Engine -ne "qwen" -or -not $script:tts -or $script:tts.HasExited) { return }
+    try {
+        $m = $json | ConvertFrom-Json
+        $dir = Join-Path $QwenDir "names"
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $file = Join-Path $dir ([IO.Path]::GetFileName([string]$m.record))
+        $req = @{ text = [string]$m.text; output_file = $file; piece = 1; mood = [int]$m.mood; tone = [string]$m.tone; who = "lead" }
+        if ($m.bridge) { $req["bridge"] = [string]$m.bridge; $req["gain"] = [Math]::Round($MoodGain[1] * [Math]::Max(0, $Volume) / 100.0, 3) }
+        $script:ttsIn.WriteLine(($req | ConvertTo-Json -Compress))
+        $task = $script:tts.StandardOutput.ReadLineAsync()
+        $r = Wait-Reply $task 30000
+        if ($r -eq "timeout") {
+            Write-Log "$Engine stopped responding - restarting it"
+            try { $script:tts.Kill() } catch { }
+            $script:tts = $null
+            [void](Start-Tts)
+        } elseif ($r -eq "ok" -and $null -eq $task.Result) {
+            Write-Log "$Engine ended unexpectedly - starting it again"
+            $script:tts = $null
+            [void](Start-Tts)
+        } elseif ($r -eq "ok") { Write-Log ("name recorded: " + $m.text) }
+    } catch { Write-Log ("could not record a name: " + $_.Exception.Message) }
 }
 
 # Ends the voice engine without cutting off its work on the graphics card. Killing it is
@@ -197,6 +227,7 @@ function Start-Tts {
         $psi.FileName = $py
         $psi.Arguments = "-I `"$script_`" --pace " + [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $Pace) + " --voices `"" + (Join-Path $QwenDir "voices") + "`""
         if ($StopFile) { $psi.Arguments += " --stop-file `"$StopFile`"" }
+        if ($NoModel) { $psi.Arguments += " --no-model" }
         $psi.WorkingDirectory = $QwenDir
     } elseif ($Engine -eq "piper") {
         if (-not ($PiperExe -and (Test-Path $PiperExe) -and $PiperModel -and (Test-Path $PiperModel))) { Write-Log "Piper not found"; return $false }
@@ -233,7 +264,7 @@ function Start-Tts {
             }
         }
         $script:ttsReady = $true
-        Write-Log "$Engine voice engine started"
+        Write-Log ("$Engine voice engine started" + $(if ($NoModel) { ": recordings only, nothing on the graphics card" } else { "" }))
         return $true
     } catch {
         Write-Log ("Could not start ${Engine}: " + $_.Exception.Message)
@@ -268,7 +299,7 @@ function Test-KeepingUp([string]$wav, [double]$genSecs) {
 }
 
 # Generates a WAV for $text and returns its path, or $null.
-function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$mood = 1, [string]$tone = "") {
+function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$mood = 1, [string]$tone = "", [string]$parts = "", [string]$bridge = "", [int]$cut = 0, [int]$over = 0, [string]$ear = "") {
     $script:wavIndex = ($script:wavIndex + 1) % 6
     $wav = Join-Path $wavDir ("line{0}.wav" -f $script:wavIndex)
     if ($script:tts -and -not $script:tts.HasExited) {
@@ -285,6 +316,11 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
             # Qwen plays the line itself while it is still being made: heard about a second after this.
             $req.Remove("output_file")
             $req["play"] = 1
+            if ($parts) { $req["parts"] = $parts }
+            if ($bridge) { $req["bridge"] = $bridge }
+            if ($cut) { $req["cut"] = 1 }
+            if ($over) { $req["over"] = 1 }
+            if ($ear) { $req["ear"] = $ear }
             $req["gain"] = [Math]::Round($MoodGain[$mood] * [Math]::Max(0, $Volume) / 100.0, 3)
             Wait-PlaybackEnd                     # a Windows-voice line from a fallback must finish first
             try {
@@ -304,10 +340,11 @@ function New-SpeechWav([string]$text, [int]$prio, [string]$who = "lead", [int]$m
                         $n = $out.Split(" ")
                         $ci = [Globalization.CultureInfo]::InvariantCulture
                         $dry = if ($n.Count -gt 4) { [double]::Parse($n[4], $ci) } else { 0 }
-                        Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech, heard after {2:0.0}s{3} ({4}, mood {5}{6})" -f
+                        if ($parts -and $n[1] -eq "0.00") { Write-Log ("ready-made line, {0}s{1}" -f $n[2], $(if ($who -ne "lead") { ", $who" } else { "" })) }
+                        else { Write-Log ("line made in {0:0.0}s for {1:0.0}s of speech, heard after {2:0.0}s{3} ({4}, mood {5}{6})" -f
                             [double]::Parse($n[1], $ci), [double]::Parse($n[2], $ci), [double]::Parse($n[3], $ci),
-                            $(if ($dry -ge 0.05) { ", gaps {0:0.0}s" -f $dry } else { "" }),
-                            $(if ($tone) { $tone } else { "-" }), $mood, $(if ($who -eq "engineer") { ", engineer" } else { "" }))
+                            $($(if ($dry -ge 0.05) { ", gaps {0:0.0}s" -f $dry } else { "" }) + $(if ($n.Count -gt 5 -and $n[5] -ne "0") { ", {0} ready-made before it" -f $n[5] } else { "" })),
+                            $(if ($tone) { $tone } else { "-" }), $mood, $(if ($who -eq "engineer") { ", engineer" } else { "" })) }
                         $script:lastWho = $who
                         return "*played*"
                     }
@@ -394,7 +431,7 @@ function Start-Playback([string]$wav, [int]$mood = 1, [string]$who = "lead") {
 
 if ($Engine -ne "windows") {
     $ok = (Start-Tts) -or $stopping
-    if (-not $ok -and $Engine -eq "qwen") {
+    if (-not $ok -and $Engine -eq "qwen" -and -not $NoModel) {
         Write-Log "Falling back to Chatterbox"
         $Engine = "chatterbox"
         $ok = (Start-Tts) -or $stopping
@@ -529,11 +566,12 @@ while (-not (Test-Stop)) {
     $line = $nextLine.Result
     if ($null -eq $line) { break }
     $nextLine = $reader.ReadLineAsync()
-    if ($line -match '^\s*\{"clip"') { Invoke-Clip $line; continue }
+    if ($line -match '"clip"\s*:') { Invoke-Clip $line; continue }
+    if ($line -match '"record"\s*:') { Invoke-Record $line; continue }
     $line = $line.Trim([char]0xFEFF, [char]0x20, [char]0x09)
     $spoken = ""
     if ($line) {
-        $eventText = $line; $ctx = ""; $prio = 20; $who = "lead"; $mood = 1; $tone = ""
+        $eventText = $line; $ctx = ""; $prio = 20; $who = "lead"; $mood = 1; $tone = ""; $parts = ""; $bridge = ""; $cut = 0; $over = 0; $ear = ""
         if ($line.StartsWith("{")) {
             try {
                 $msg = $line | ConvertFrom-Json
@@ -541,6 +579,11 @@ while (-not (Test-Stop)) {
                 if ($msg.prio) { $prio = [int]$msg.prio }
                 if ($msg.who) { $who = [string]$msg.who }
                 if ($msg.tone) { $tone = [string]$msg.tone }
+                if ($msg.parts) { $parts = [string]$msg.parts }
+                if ($msg.bridge) { $bridge = [string]$msg.bridge }
+                if ($msg.cut) { $cut = 1 }
+                if ($msg.over) { $over = 1 }
+                if ($msg.ear) { $ear = [string]$msg.ear }
                 if ($null -ne $msg.mood) { $mood = [Math]::Max(0, [Math]::Min(3, [int]$msg.mood)) }
             } catch { }
         }
@@ -550,7 +593,7 @@ while (-not (Test-Stop)) {
             if ($aiText) { $spoken = $aiText }
         }
         $recent.Add($spoken); while ($recent.Count -gt 6) { $recent.RemoveAt(0) }
-        $wav = New-SpeechWav $spoken $prio $who $mood $tone   # also overlaps the previous line's playback
+        $wav = New-SpeechWav $spoken $prio $who $mood $tone $parts $bridge $cut $over $ear   # also overlaps the previous line's playback
         if ($wav -and $wav -ne "*played*") { try { Start-Playback $wav $mood $who } catch { Write-Log ("playback failed: " + $_.Exception.Message) } }
     }
     $count++

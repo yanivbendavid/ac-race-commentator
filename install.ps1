@@ -44,7 +44,7 @@ function Find-Ac {
 }
 
 Write-Host "Race Commentator - installer" -ForegroundColor White
-foreach ($f in "RaceCommentator.py", "engineer.py", "coach.py", "championship.py", "phrases.py", "speaker.ps1", "install_voice.ps1", "qwen\qwen_engine.py") {
+foreach ($f in "RaceCommentator.py", "engineer.py", "coach.py", "championship.py", "phrases.py", "library.py", "ready.py", "field.py", "speaker.ps1", "install_voice.ps1", "qwen\qwen_engine.py") {
     if (-not (Test-Path -LiteralPath (Join-Path $From $f))) { Fail "$f is missing. Extract the whole zip first, then run Install.bat from the extracted folder." }
 }
 

@@ -40,7 +40,8 @@ are kept, and the voice isn't downloaded again.
 
 Start a race or qualifying session. The voice needs about 15-50 seconds to load (longer
 in VR), then the commentary starts. In the game you can open the app window from the apps bar on the right side
-of the screen: it shows the lines as they are spoken and has buttons for the voice and
+of the screen: it shows the lines as they are spoken and has buttons at the bottom:
+**Voice** (on / off), **Live** (off = only recordings), **Radio** (the engineer: CUT / OVER / OFF), **Engineer ear** and
 **Chatty** (1 = key moments only, 2 = normal, 3 = almost non-stop, the default).
 
 ## Downloading the model yourself
@@ -72,8 +73,13 @@ Edit `config.ini` in the app folder (then restart the session):
 |---|---|
 | `engine = qwen` | The voice. `qwen` (natural, GPU), `kokoro`, `piper` or `windows` (built-in, robotic) |
 | `pace = 1.0` | Speaking speed: `0.9` calmer, `1.1` faster |
+| `analyst = 1` | The second voice that explains the race: 1 = on, 0 = off |
+| `live_share = 30` | Percent of the talk made live on the graphics card; the rest is ready-made recordings |
+| `recordings_only = 0` | 1 = only recordings: Qwen is loaded only for a moment, to record a driver's name it has never heard (the in-game **Live** button too) |
 | `chattiness = 3` | 1 = key moments only, 2 = normal, 3 = almost non-stop |
 | `[engineer] enabled = 1` | The race engineer on team radio (the in-game **Radio** button too) |
+| `[engineer] talk_over = 0` | 0 = he cuts the commentator off, 1 = he talks over him (the **Radio** button: CUT / OVER / OFF) |
+| `[engineer] ear = both` | Where he is heard: `both`, `left` or `right` ear (the **Engineer ear** button too) |
 | `detail = 3` | How much detail in calls (order rundowns, lap info) |
 | `[ai] enabled = 0` | Optional: Claude rewrites the lines (needs an Anthropic API key) |
 

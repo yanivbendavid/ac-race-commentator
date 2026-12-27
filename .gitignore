@@ -25,4 +25,13 @@ qwen/python/
 qwen/hf/
 piper/
 dist/
+
+# ready-made lines: made with tools/make_library.py, shipped in the release zip
+qwen/library/
+qwen/clips/talk_*
+qwen/clips/part_*
+qwen/clips/an_*
+qwen/clips/say_*
+# recorded driver names stay on this PC
+qwen/names/
 qwen/models/

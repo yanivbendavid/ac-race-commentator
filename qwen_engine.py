@@ -7,7 +7,15 @@ Runs with the portable Python in qwen\\python. One JSON object per line on stdin
     speech> <secs until it could start>" once it is heard, or ERROR.
   {"text": "...", "output_file": "C:/.../line1.wav", ...}
     the same protocol as the other engines: writes a 16-bit WAV and prints its
-    path (or ERROR).
+    path (or ERROR). With "piece": 1 the file is a trimmed .ogg or .wav recording for the
+    ready-made library, and the answer is "path|seconds".
+  {"text": "...", "play": 1, "parts": "library/x.ogg:0.03|names/y.ogg:0.2", ...}
+    plays ready-made recordings joined together (file:silence after it). The
+    graphics card does nothing for these; the text is only spoken live if a
+    recording can't be read.
+    "bridge": "parts;parts;..." are short ready-made lines, played one after
+    another only while this line isn't ready and nothing else is heard. They
+    also work with "output_file", so recording a name leaves no silence.
 
 The commentator's voice comes from qwen\\voices\\commentator.wav and the words
 spoken in it (commentator.txt). That clip was made once with Qwen's VoiceDesign
@@ -152,6 +160,73 @@ def write_wav(path, audio, sample_rate):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- ready-made recordings
+
+def level(a, sr=24000):
+    """The same loudness for every recording, judged on its louder parts."""
+    import numpy as np
+    f = int(sr * 0.02)
+    n = max(1, len(a) // f)
+    e = np.sqrt((a[:n * f].reshape(-1, f) ** 2).mean(1)) if len(a) >= f else np.array([1.0])
+    loud = e[e > e.max() * 0.2]
+    return a * (0.1 / max(1e-4, float(np.sqrt((loud ** 2).mean())))) if len(loud) else a
+
+
+def make_piece(a, sr=24000):
+    """Silence cut off at both ends, loudness set, edges softened: ready to be joined."""
+    import numpy as np
+    f = int(sr * 0.01)
+    n = len(a) // f
+    e = np.sqrt((a[:n * f].reshape(n, f) ** 2).mean(1))
+    on = np.where(e > max(e.max() * 0.04, 0.003))[0]
+    a = level(a[max(0, (on[0] - 2) * f):min(len(a), (on[-1] + 4) * f)].copy(), sr)
+    k = min(int(sr * 0.005), len(a) // 4)
+    a[:k] *= np.linspace(0, 1, k)
+    a[-k:] *= np.linspace(1, 0, k)
+    return a
+
+
+def write_piece(path, a, sr):
+    import numpy as np
+    import soundfile
+    a = np.asarray(a, np.float32)
+    top = float(np.abs(a).max())
+    if top > 0.97:
+        a = a * (0.97 / top)
+    if path.endswith(".wav"):                        # during a race: nothing but plain Python
+        write_wav(path, a, sr)
+        return
+    tmp = path + ".tmp"
+    soundfile.write(tmp, a, sr, format="OGG", subtype="VORBIS")
+    os.replace(tmp, path)
+
+
+def load_bridges(here, req, gain):
+    out = []
+    for b in (req.get("bridge") or "").split(";"):
+        if b:
+            try:
+                out.append(join_parts(here, b, gain))
+            except Exception as e:
+                sys.stderr.write("bridge line not usable: %r\n" % (e,))
+    return out
+
+
+def join_parts(here, parts, gain, radio_seed=None):
+    """The recordings of a line as 16-bit samples, at the wanted peak level."""
+    import numpy as np
+    import soundfile
+    out = []
+    for p in parts.split("|"):
+        name, gap = p.rsplit(":", 1)
+        a, sr = soundfile.read(os.path.join(here, *name.split("/")), dtype="float32")
+        out += [level(a, sr), np.zeros(int(sr * float(gap)), np.float32)]
+    a = np.concatenate(out[:-1])
+    if radio_seed is not None:                       # one radio message, however many recordings it has
+        a = radio(a, 24000, radio_seed)
+    return to_pcm(a, gain / max(0.05, float(np.abs(a).max())))
+
+
 # ---------------------------------------------------------------- streaming playback
 # Lines are played while they are still being made: the first words are heard
 # about a second after the request instead of after the whole line is ready.
@@ -277,18 +352,33 @@ class Line:
         self.start_at = None              # sample position where it starts
         self.end_at = None
         self.dry = 0.0                    # seconds it ran out of audio mid-line
+        self.pause = 0.0                  # breath before it, when it follows another line
+        self.ear = "both"                 # left | right | both
+        self.cut = False                  # don't wait for the line being heard
+        self.keep = who == "engineer"     # is not cut off by a big moment
+        self.dropped = False              # a big moment came: not to be heard any more
+        self.bridge = []                  # ready-made lines against silence until this one is ready
+        self.bridged = 0                  # how many of them were needed
 
 
 class Player:
     """Plays lines one after another through the Windows wave-out device while
     they are being made. Team radio can cut in over the commentator."""
 
-    def __init__(self, sr):
+    DUCKED = 0.4                          # how loud the commentator is while the engineer talks over him
+
+    def __init__(self, sr, under=None):
+        """under: the player that gets quieter while this one is heard (team radio on top)."""
         import threading
         from collections import deque
         from ctypes import wintypes as wt
         self.sr = sr
-        self.mm = ctypes.windll.winmm
+        self.under = under
+        self.over = False                 # this one is being heard on top of the other
+        self.gain = 1.0
+        self.base = 0                     # samples played before the output was last restarted
+        self.tape = deque()               # (sample position, samples at full volume, ear) not yet heard
+        self.mm = ctypes.WinDLL("winmm")       # its own: there can be two players
 
         class WAVEFORMATEX(ctypes.Structure):
             _fields_ = [("wFormatTag", wt.WORD), ("nChannels", wt.WORD), ("nSamplesPerSec", wt.DWORD),
@@ -305,7 +395,7 @@ class Player:
             _fields_ = [("wType", wt.UINT), ("u", ctypes.c_ubyte * 8)]
 
         self.WAVEHDR, self.MMTIME = WAVEHDR, MMTIME
-        fmt = WAVEFORMATEX(1, 1, sr, sr * 2, 2, 16, 0)
+        fmt = WAVEFORMATEX(1, 2, sr, sr * 4, 4, 16, 0)       # stereo: a line can be in one ear only
         self.h = ctypes.c_void_p()
         mm = self.mm
         mm.waveOutOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), wt.UINT, ctypes.POINTER(WAVEFORMATEX),
@@ -326,6 +416,8 @@ class Player:
         self.written = 0                  # samples handed over since the last reset
         self.alive = True
         dump = os.environ.get("RC_PLAY_DUMP")    # testing: keep a copy of what is played
+        if dump and under is not None:
+            dump += ".radio"
         self.dump = open(dump, "wb") if dump else None
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -334,6 +426,28 @@ class Player:
         with self.cv:
             self.queue.append(line)
             self.cv.notify()
+
+    def instant(self, line, cut):
+        """A big moment (line.keep: not cut off by the next one): heard now (cut 1; 2 = whatever is being said), or right after the
+        line being heard (cut 0). Calm lines that wait or are still being made are dropped."""
+        with self.cv:
+            for old in [q for q in self.queue if q.who != "engineer"]:
+                self.queue.remove(old)
+                old.dropped = True
+                old.started.set()
+            cur = self.cur
+            playing = cur is not None and (cur.end_at is None or self.position() < cur.end_at)
+            if playing and cut and (cut > 1 or not cur.keep):
+                cur.dropped = True
+                self.cut()
+                self.cur = None
+            line.done = line.ready = True
+            self.queue.appendleft(line)
+            try:
+                import numpy as np
+                self.step(np)
+            except Exception as e:
+                sys.stderr.write("player error: %r\n" % (e,))
 
     def poke(self):
         with self.cv:
@@ -346,10 +460,50 @@ class Player:
             return self.written
         v = int.from_bytes(bytes(t.u[:4]), "little")
         if t.wType == 4:                                   # TIME_BYTES
-            v //= 2
-        return min(v, self.written)
+            v //= 4
+        return min(self.base + v, self.written)
 
-    def write(self, pcm):
+    def volume(self, gain):
+        """Changes the volume at once, also of what Windows already has: that is taken back and
+        handed over again, from the sample that is being heard."""
+        with self.cv:
+            if not self.alive or gain == self.gain:
+                return
+            import numpy as np
+            pos = self.position()
+            rest = [(a[max(0, pos - at):], ear) for at, a, ear in self.tape if at + len(a) > pos]
+            old, self.gain = self.gain, gain
+            if not rest:
+                return
+            if self.dump:                                  # that part is written again
+                self.dump.seek(-4 * (self.written - pos), 2)
+                self.dump.truncate()
+            self.mm.waveOutReset(self.h)
+            self.release()
+            self.tape.clear()
+            self.base = self.written = pos
+            n = min(len(rest[0][0]), int(self.sr * 0.05))   # a short slope instead of a step
+            self.write(rest[0][0][:n], rest[0][1], np.linspace(old, gain, n))
+            self.write(rest[0][0][n:], rest[0][1])
+            for a, ear in rest[1:]:
+                self.write(a, ear)
+
+    def write(self, pcm, ear="both", slope=None):
+        import numpy as np
+        if not len(pcm):
+            return
+        pcm = np.asarray(pcm)
+        self.tape.append((self.written, pcm, ear))
+        while self.tape and self.tape[0][0] + len(self.tape[0][1]) < self.position() - self.sr:
+            self.tape.popleft()
+        if slope is not None or self.gain != 1.0:
+            pcm = (pcm * (self.gain if slope is None else slope)).astype("<i2")
+        both = np.zeros((len(pcm), 2), "<i2")
+        if ear != "right":
+            both[:, 0] = pcm
+        if ear != "left":
+            both[:, 1] = pcm
+        pcm = both
         step = self.sr // 10                               # 0.1 s pieces: a cut-in is quick
         for i in range(0, len(pcm), step):
             buf = ctypes.create_string_buffer(pcm[i:i + step].tobytes())
@@ -371,7 +525,8 @@ class Player:
     def cut(self):
         self.mm.waveOutReset(self.h)
         self.release()
-        self.written = 0
+        self.tape.clear()
+        self.written = self.base = 0
         for line in self.waiting_start:
             line.started.set()
         self.waiting_start = []
@@ -400,26 +555,49 @@ class Player:
         if cur is not None:
             done = cur.done                                # read first: chunks may still arrive
             while cur.chunks:
-                self.write(cur.chunks.popleft())
+                self.write(cur.chunks.popleft(), cur.ear)
             if done and cur.end_at is None:
                 cur.end_at = self.written
-        if not self.queue or not self.queue[0].ready:
+        if self.over and not self.queue and cur is not None and cur.end_at is not None and pos >= cur.end_at:
+            self.over = False
+            self.under.volume(1.0)
+        if not self.queue:
+            return
+        if not self.queue[0].ready:
+            wait = self.queue[0]
+            if wait.bridge and (cur is None or cur.end_at is not None) and self.written - pos < self.sr * 0.05:
+                b = Line("lead")                           # silence ahead: say something ready-made
+                self.write(np.zeros(int(self.sr * 0.25), "<i2"))
+                b.start_at = self.written
+                self.write(wait.bridge.pop(0))
+                b.end_at, b.done, b.ready = self.written, True, True
+                wait.bridged += 1
+                self.cur = b
             return
         if cur is not None and cur.end_at is None:
             return                                         # still being made
         nxt = self.queue.popleft()
         playing = cur is not None and pos < cur.end_at
-        if (playing and nxt.who == "engineer" and cur.who != "engineer"
-                and (cur.end_at - pos) / float(self.sr) > 1.2):
+        if (playing and (nxt.cut or nxt.who == "engineer" and cur.who != "engineer" and not cur.keep)
+                and (cur.end_at - pos) / float(self.sr) > (0.3 if nxt.cut else 1.2)):
             self.cut()                                     # team radio cuts in, like on TV
             playing = False
         if playing and cur.who != nxt.who:
             self.write(np.zeros(int(self.sr * 0.18), "<i2"))   # natural hand-over between voices
+        elif playing and nxt.pause:
+            self.write(np.zeros(int(self.sr * nxt.pause), "<i2"))
         nxt.start_at = self.written
+        if self.under is not None and not self.over:
+            self.over = True
+            self.under.volume(self.DUCKED)
+        if self.dump:                                      # testing: when each line starts
+            import time
+            with open(self.dump.name + ".txt", "a") as f:
+                f.write("%.3f %s keep=%d ahead=%.2f\n" % (time.time(), nxt.who, nxt.keep, max(0, self.written - pos) / float(self.sr) if playing else 0))
         self.cur = nxt
         self.waiting_start.append(nxt)
         while nxt.chunks:
-            self.write(nxt.chunks.popleft())
+            self.write(nxt.chunks.popleft(), nxt.ear)
 
     def hush(self):
         """Silence at once and stay silent (the voice is being switched off)."""
@@ -446,6 +624,10 @@ class Player:
         self.mm.waveOutClose(self.h)
 
 
+class Dropped(Exception):
+    """A big moment took the place of this line."""
+
+
 class Stopped(Exception):
     """The voice is being switched off: leave the line where it is."""
 
@@ -460,6 +642,7 @@ def main():
                     help="icl: closest copy of the voice; xvec: lighter and faster")
     ap.add_argument("--stop-file", default="", help="when this file appears: go silent, finish the work "
                     "already on the graphics card, free it and exit")
+    ap.add_argument("--no-model", action="store_true", help="only play recordings: the graphics card is not used")
     args = ap.parse_args()
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, here)                      # for pace.py (-I skips it)
@@ -472,13 +655,48 @@ def main():
     import time
     stop = threading.Event()
     player = [None]
+    radio_player = [None]                         # the engineer's own, for talking over the commentator
+    player_lock = threading.Lock()
+    now_file = os.path.splitext(args.stop_file)[0] + ".now" if args.stop_file else ""
+
+    def get_player():
+        with player_lock:
+            if player[0] is None:
+                player[0] = Player(24000)
+        return player[0]
+
+    def get_radio():
+        under = get_player()
+        with player_lock:
+            if radio_player[0] is None:
+                radio_player[0] = Player(24000, under)
+        return radio_player[0]
+
+    def instant():
+        """The app puts big moments in this file, so they don't wait for the line being made."""
+        try:
+            with open(now_file, encoding="utf-8") as f:
+                req = json.load(f)
+            os.remove(now_file)
+        except (OSError, ValueError):
+            return                                # still being written: next time
+        try:
+            line = Line("lead")
+            line.keep = bool(req.get("keep"))
+            line.chunks.append(join_parts(here, req["parts"], float(req.get("gain", 0.9))))
+            get_player().instant(line, int(req.get("cut", 0)))
+        except Exception as e:
+            sys.stderr.write("instant line not usable: %r\n" % (e,))
 
     def watch():
         while not os.path.exists(args.stop_file):
-            time.sleep(0.05)
+            if os.path.exists(now_file):
+                instant()
+            time.sleep(0.02)
         stop.set()
-        if player[0] is not None:
-            player[0].hush()
+        for p in (radio_player[0], player[0]):
+            if p is not None:
+                p.hush()
 
     if args.stop_file:
         threading.Thread(target=watch, daemon=True).start()
@@ -493,15 +711,19 @@ def main():
     import logging
     logging.disable(logging.WARNING)
     import numpy as np
-    import torch
-    torch.set_num_threads(2)
-    from faster_qwen3_tts import FasterQwen3TTS
+    model = None
+    if not args.no_model:
+        import torch
+        torch.set_num_threads(2)
+        from faster_qwen3_tts import FasterQwen3TTS
     if stop.is_set():
         return
 
     def release():
         """Let the graphics card finish what it was given, then hand the memory back."""
         nonlocal model
+        if model is None:
+            return
         import gc
         torch.cuda.synchronize()
         model = None
@@ -509,10 +731,11 @@ def main():
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
-    model = FasterQwen3TTS.from_pretrained(find_model(here, args.model), device="cuda")
+    if not args.no_model:
+        model = FasterQwen3TTS.from_pretrained(find_model(here, args.model), device="cuda")
     # Voices: the commentator, and the race engineer if his clip is there.
     voices = {}
-    for who in ("commentator", "engineer"):
+    for who in ("commentator", "engineer", "analyst"):         # the analyst: only when recording lines
         wav = os.path.join(args.voices, who + ".wav")
         txt = os.path.join(args.voices, who + ".txt")
         if os.path.isfile(wav) and os.path.isfile(txt):
@@ -520,9 +743,9 @@ def main():
                 voices[who] = (wav, f.read().strip())
     counter = [0]
 
-    def speak(text, mood, tone="", who="lead"):
+    def speak(text, mood, tone="", who="lead", piece=False):
         mood = max(0, min(3, mood))
-        role = "engineer" if who == "engineer" and "engineer" in voices else "commentator"
+        role = who if who in ("engineer", "analyst") and who in voices else "commentator"
         ref_audio, ref_text = voices[role]
         wavs, sr = model.generate_voice_clone(
             text=text, language="English", ref_audio=ref_audio, ref_text=ref_text,
@@ -532,7 +755,9 @@ def main():
         audio = pace.tighten(audio, sr)
         if abs(args.pace - 1.0) > 0.01 and role != "engineer":
             audio = pace.wsola(audio, max(0.7, min(1.4, args.pace)), sr)
-        if role == "engineer":
+        if piece:
+            audio = make_piece(audio, sr)
+        elif role == "engineer":
             counter[0] += 1
             audio = radio(audio, sr, counter[0])
         return audio, sr
@@ -547,7 +772,7 @@ def main():
         if value > 0:
             d[key] = value if first else 0.7 * d[key] + 0.3 * value
 
-    def stream(text, mood, tone="", who="lead", gain=0.9, line=None, first=False):
+    def stream(text, mood, tone="", who="lead", gain=0.9, line=None, first=False, out=None):
         """Make a line in pieces. With `line`, the pieces go to the player, which
         starts once playing can no longer run dry. Returns (seconds to make it,
         seconds of speech, seconds until it could start)."""
@@ -589,6 +814,9 @@ def main():
             if stop.is_set():
                 pieces.close()
                 raise Stopped()
+            if line is not None and line.dropped:
+                pieces.close()
+                raise Dropped()
             chunks += 1
             if slow:
                 time.sleep(slow)
@@ -609,7 +837,7 @@ def main():
                 if have >= max(0.3, est * max(0.0, 1.0 - r) + 0.25) and (chunks >= 2 or r > 1.3):
                     line.ready = True
                     ready_after = now
-                    player[0].poke()
+                    (out or player[0]).poke()
         a = tight.flush()
         push(fx.process(a) if fx is not None else a)
         if fx is not None:
@@ -620,7 +848,7 @@ def main():
             if not line.ready:
                 line.ready = True
                 ready_after = total
-            player[0].poke()
+            (out or player[0]).poke()
         learn(d, "rms", tight.line_max, first)
         learn(d, "peak", peak, first)
         if fx is not None:
@@ -636,8 +864,9 @@ def main():
     try:
         if stop.is_set():
             raise Stopped()
-        stream("Ready to go, lights out and away we go.", 1, first=True)
-        if "engineer" in voices:
+        if model is not None:
+            stream("Ready to go, lights out and away we go.", 1, first=True)
+        if model is not None and "engineer" in voices:
             stream("Radio check, loud and clear.", 1, who="engineer", first=True)
     except Stopped:
         release()
@@ -660,32 +889,76 @@ def main():
             mood, tone, who = int(req.get("mood", 1)), req.get("tone") or "", req.get("who") or "lead"
             if text and req.get("play"):
                 # played here while it is being made
-                if player[0] is None:
-                    player[0] = Player(24000)
-                line = Line("engineer" if who == "engineer" else "lead")
-                player[0].add(line)
+                get_player()
+                line = Line(who if who in ("engineer", "analyst") else "lead")
+                gain = float(req.get("gain", 0.9))
+                line.cut = bool(req.get("cut"))
+                line.ear = req.get("ear") or "both"
+                mine, carrier = player[0], None
+                if req.get("over"):                       # heard together with the commentator
+                    mine = get_radio()
+                    if req.get("bridge"):
+                        carrier = Line("lead")            # nothing to hear itself, but keeps the talk going
+                        carrier.bridge = load_bridges(here, req, gain)
+                        player[0].add(carrier)
+                else:
+                    line.bridge = load_bridges(here, req, gain)
+                mine.add(line)
+                pcm = None
+                if req.get("parts"):
+                    try:
+                        pcm = join_parts(here, req["parts"], gain, int(time.time()) if who == "engineer" else None)
+                    except Exception as e:
+                        sys.stderr.write("recording not usable, speaking it: %r\n" % (e,))
                 try:
-                    made_s, audio_s, ready_s = stream(text, mood, tone, who,
-                                                      float(req.get("gain", 0.9)), line)
+                    if pcm is not None:
+                        line.chunks.append(pcm)
+                        line.pause = 0.2
+                        made_s, audio_s, ready_s = 0.0, len(pcm) / 24000.0, 0.0
+                    elif model is None:
+                        made_s, audio_s, ready_s = 0.01, 0.0, 0.0     # nothing here can say it
+                    else:
+                        made_s, audio_s, ready_s = stream(text, mood, tone, who, gain, line, out=mine)
                 finally:
                     line.done = line.ready = True
-                    player[0].poke()
+                    mine.poke()
+                    if carrier is not None:
+                        carrier.done = carrier.ready = True
+                        player[0].poke()
                 t_end = time.time() + 30.0        # reply once it is heard, as before
-                while not line.started.wait(0.1) and not stop.is_set() and time.time() < t_end:
+                while mine is player[0] and not line.started.wait(0.1) and not stop.is_set() and time.time() < t_end:
                     pass
-                reply = "PLAYED %.2f %.2f %.2f %.2f" % (made_s, audio_s, ready_s, line.dry)
+                reply = "PLAYED %.2f %.2f %.2f %.2f %d" % (made_s, audio_s, ready_s, line.dry, line.bridged)
             elif text and out:
-                audio, sr = speak(text, mood, tone, who)
-                write_wav(out, audio, sr)
-                reply = out
+                line = None
+                if req.get("bridge"):
+                    get_player()
+                    line = Line("lead")                    # nothing to hear itself, but keeps the talk going
+                    line.bridge = load_bridges(here, req, float(req.get("gain", 0.9)))
+                    player[0].add(line)
+                try:
+                    audio, sr = speak(text, mood, tone, who, bool(req.get("piece")))
+                finally:
+                    if line is not None:
+                        line.done = line.ready = True
+                        player[0].poke()
+                if req.get("piece"):
+                    write_piece(out, audio, sr)
+                    reply = "%s|%.2f" % (out, len(audio) / float(sr))
+                else:
+                    write_wav(out, audio, sr)
+                    reply = out
         except Stopped:
             break
+        except Dropped:
+            reply = "PLAYED 0.01 0.00 0.00 0.00 0"
         except Exception as e:
             sys.stderr.write("qwen error: %r\n" % (e,))
         proto.write(reply + "\n")
         proto.flush()
-    if player[0] is not None and not stop.is_set():
-        player[0].close()                         # let the last line be heard
+    for p in (radio_player[0], player[0]):
+        if p is not None and not stop.is_set():
+            p.close()                             # let the last line be heard
     release()
 
 
